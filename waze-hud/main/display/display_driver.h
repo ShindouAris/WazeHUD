@@ -13,12 +13,13 @@ public:
     esp_err_t init();
     esp_err_t drawRegion(const Rect &region, const uint16_t *pixels);
     esp_err_t setBrightness(uint8_t percent);
-    esp_err_t setOrientation(bool mirrored, bool rotated180);
+    esp_err_t setOrientation(bool mirrored, bool rotated180, bool portrait);
     bool ready() const { return ready_; }
 
 private:
     DisplayDriver() = default;
     bool ready_{false};
+    bool portrait_{false};
     void *panel_{nullptr};
     void *io_{nullptr};
     void *transferDone_{nullptr};

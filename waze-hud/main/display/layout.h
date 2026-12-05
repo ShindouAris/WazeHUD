@@ -15,6 +15,7 @@ namespace layout {
 constexpr int Width = 320;
 constexpr int Height = 170;
 constexpr Rect Full{0, 0, 320, 170};
+constexpr Rect Portrait{0, 0, Height, Width};
 constexpr int MaxRegionPixels = Width * Height;
 }  // namespace layout
 

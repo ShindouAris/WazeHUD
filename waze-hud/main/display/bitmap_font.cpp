@@ -180,6 +180,21 @@ void drawGlyph(Canvas &canvas, int x, int y, DecodedGlyph glyph, uint16_t color,
         case Tone::None: break;
     }
 }
+
+void blendPixel(uint16_t &destination, uint16_t color, uint8_t alpha) {
+    if (alpha == 255) {
+        destination = color;
+        return;
+    }
+    const uint32_t inverse = 255U - alpha;
+    const uint32_t red = ((((color >> 11U) & 0x1FU) * alpha) +
+                          (((destination >> 11U) & 0x1FU) * inverse) + 127U) / 255U;
+    const uint32_t green = ((((color >> 5U) & 0x3FU) * alpha) +
+                            (((destination >> 5U) & 0x3FU) * inverse) + 127U) / 255U;
+    const uint32_t blue = (((color & 0x1FU) * alpha) +
+                           ((destination & 0x1FU) * inverse) + 127U) / 255U;
+    destination = static_cast<uint16_t>((red << 11U) | (green << 5U) | blue);
+}
 }  // namespace
 
 Canvas::Canvas(uint16_t *pixels, int width, int height) : pixels_(pixels), width_(width), height_(height) {}
@@ -187,9 +202,7 @@ Canvas::Canvas(uint16_t *pixels, int width, int height) : pixels_(pixels), width
 void Canvas::clear(uint16_t color) { std::fill(pixels_, pixels_ + width_ * height_, color); }
 
 void Canvas::pixel(int x, int y, uint16_t color) {
-    x += translationX_;
-    y += translationY_;
-    if (x >= 0 && y >= 0 && x < width_ && y < height_) pixels_[y * width_ + x] = color;
+    alphaPixel(x, y, color, 255);
 }
 
 void Canvas::fillRect(int x, int y, int width, int height, uint16_t color) {
@@ -197,9 +210,13 @@ void Canvas::fillRect(int x, int y, int width, int height, uint16_t color) {
     y += translationY_;
     const int left = std::max(0, x), top = std::max(0, y);
     const int right = std::min(width_, x + width), bottom = std::min(height_, y + height);
-    if (right <= left || bottom <= top) return;
-    for (int row = top; row < bottom; ++row)
-        std::fill(pixels_ + row * width_ + left, pixels_ + row * width_ + right, color);
+    if (right <= left || bottom <= top || opacity_ == 0) return;
+    for (int row = top; row < bottom; ++row) {
+        auto *start = pixels_ + row * width_ + left;
+        auto *end = start + (right - left);
+        if (opacity_ == 255) std::fill(start, end, color);
+        else for (auto *pixel = start; pixel < end; ++pixel) blendPixel(*pixel, color, opacity_);
+    }
 }
 
 void Canvas::line(int x0, int y0, int x1, int y1, uint16_t color, int thickness) {
@@ -241,20 +258,9 @@ void Canvas::triangle(int x0,int y0,int x1,int y1,int x2,int y2,uint16_t color) 
 void Canvas::alphaPixel(int x, int y, uint16_t color, uint8_t alpha) {
     x += translationX_;
     y += translationY_;
+    if (opacity_ != 255) alpha = static_cast<uint8_t>((alpha * opacity_ + 127) / 255);
     if (alpha == 0 || x < 0 || y < 0 || x >= width_ || y >= height_) return;
-    uint16_t &destination = pixels_[y * width_ + x];
-    if (alpha == 255) {
-        destination = color;
-        return;
-    }
-    const uint32_t inverse = 255U - alpha;
-    const uint32_t red = ((((color >> 11U) & 0x1FU) * alpha) +
-                          (((destination >> 11U) & 0x1FU) * inverse) + 127U) / 255U;
-    const uint32_t green = ((((color >> 5U) & 0x3FU) * alpha) +
-                            (((destination >> 5U) & 0x3FU) * inverse) + 127U) / 255U;
-    const uint32_t blue = (((color & 0x1FU) * alpha) +
-                           ((destination & 0x1FU) * inverse) + 127U) / 255U;
-    destination = static_cast<uint16_t>((red << 11U) | (green << 5U) | blue);
+    blendPixel(pixels_[y * width_ + x], color, alpha);
 }
 
 void Canvas::alphaMask(int x, int y, const assets::AlphaMask &mask, uint16_t color) {
@@ -309,6 +315,8 @@ const assets::FontGlyph *fontGlyph(const assets::BitmapFont &font, uint32_t code
     }
     if (first < font.glyphCount && font.glyphs[first].codepoint == codepoint)
         return &font.glyphs[first];
+    if (codepoint >= 0x2010 && codepoint <= 0x2015) return fontGlyph(font, '-');
+    if (codepoint == 0x00A0) return fontGlyph(font, ' ');
     if (codepoint != static_cast<uint32_t>('?')) return fontGlyph(font, '?');
     return nullptr;
 }

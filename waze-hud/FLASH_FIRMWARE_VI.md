@@ -125,10 +125,10 @@ Sau khi board khởi động lại:
 3. Kết nối bằng ứng dụng hỗ trợ HLP/1 và bắt đầu dẫn đường.
 4. Bấm ngắn KEY để xoay màn hình; giữ KEY khoảng 1,2 giây để xem trạng thái pin và BLE.
 
-Có thể xem log bằng:
+Có thể xem log qua UART0 bằng bộ chuyển USB–UART mức 3,3 V. Dùng cổng COM của bộ chuyển trong lệnh dưới đây. Cổng USB-C trên board mặc định mang dữ liệu HLP/1.
 
 ```powershell
-idf.py -p COM9 monitor
+idf.py -p COM10 monitor
 ```
 
 Thoát monitor bằng `Ctrl+]`. Hãy đóng monitor trước khi rút USB hoặc flash lại.

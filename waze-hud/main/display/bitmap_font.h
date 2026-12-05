@@ -12,6 +12,7 @@ public:
 
     void clear(uint16_t color);
     void setTranslation(int x, int y) { translationX_ = x; translationY_ = y; }
+    void setOpacity(uint8_t opacity) { opacity_ = opacity; }
     void pixel(int x, int y, uint16_t color);
     void fillRect(int x, int y, int width, int height, uint16_t color);
     void line(int x0, int y0, int x1, int y1, uint16_t color, int thickness = 1);
@@ -41,6 +42,7 @@ private:
     int height_;
     int translationX_{0};
     int translationY_{0};
+    uint8_t opacity_{255};
 };
 
 }  // namespace waze_hud

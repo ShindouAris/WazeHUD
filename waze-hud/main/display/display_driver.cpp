@@ -173,8 +173,9 @@ esp_err_t DisplayDriver::init() {
 esp_err_t DisplayDriver::drawRegion(const Rect &region, const uint16_t *pixels) {
     ESP_RETURN_ON_FALSE(ready_ && panel_ != nullptr && pixels != nullptr, ESP_ERR_INVALID_STATE,
                         kTag, "Display is not ready");
+    const Rect viewport = portrait_ ? layout::Portrait : layout::Full;
     ESP_RETURN_ON_FALSE(region.x >= 0 && region.y >= 0 && region.width > 0 && region.height > 0 &&
-                        region.x + region.width <= layout::Width && region.y + region.height <= layout::Height,
+                        region.x + region.width <= viewport.width && region.y + region.height <= viewport.height,
                         ESP_ERR_INVALID_ARG, kTag, "Invalid dirty region");
     auto panel = static_cast<esp_lcd_panel_handle_t>(panel_);
     // The S3 i80/GDMA path is most reliable with short descriptors. Keep the
@@ -201,17 +202,19 @@ esp_err_t DisplayDriver::setBrightness(uint8_t percent) {
     return ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
 
-esp_err_t DisplayDriver::setOrientation(bool mirrored, bool rotated180) {
+esp_err_t DisplayDriver::setOrientation(bool mirrored, bool rotated180, bool portrait) {
     ESP_RETURN_ON_FALSE(ready_ && panel_ != nullptr, ESP_ERR_INVALID_STATE,
                         kTag, "Display is not ready");
-    // XY is swapped for 320x170 landscape. Native X toggles the 180-degree
-    // mounting orientation; native Y is the logical horizontal mirror used
-    // for windshield projection. Compose both transforms rather than letting
-    // one setting overwrite the other.
-    const bool mirrorX = rotated180;
-    const bool baseMirrorY = !rotated180;
-    const bool mirrorY = mirrored ? !baseMirrorY : baseMirrorY;
-    return esp_lcd_panel_mirror(static_cast<esp_lcd_panel_handle_t>(panel_), mirrorX, mirrorY);
+    auto panel = static_cast<esp_lcd_panel_handle_t>(panel_);
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_swap_xy(panel, !portrait), kTag, "Panel axis swap failed");
+    // Horizontal projection mirroring maps to a different native axis after XY swap.
+    const bool mirrorX = portrait ? rotated180 != mirrored : rotated180;
+    const bool mirrorY = portrait ? rotated180 : rotated180 == mirrored;
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(panel, mirrorX, mirrorY), kTag, "Panel mirror failed");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_set_gap(panel, portrait ? 35 : 0, portrait ? 0 : 35),
+                        kTag, "Panel gap setup failed");
+    portrait_ = portrait;
+    return ESP_OK;
 }
 
 }  // namespace waze_hud

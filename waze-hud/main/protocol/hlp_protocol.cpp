@@ -3,10 +3,13 @@
 #include "bluetooth/ble_transport.h"
 #include "config/device_config.h"
 #include "cJSON.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 #include "state/hud_state_store.h"
+#include <cstdio>
 #include <cstring>
 
 namespace waze_hud {
@@ -25,6 +28,15 @@ HlpProtocol &HlpProtocol::instance() {
 
 esp_err_t HlpProtocol::start() {
     hlp_receiver_init(&receiver_, frameEntry, this);
+    hlp_receiver_init(&usbReceiver_, usbFrameEntry, this);
+#if CONFIG_WAZE_HUD_USB_SERIAL
+    usb_serial_jtag_driver_config_t config{};
+    config.tx_buffer_size = 2048;
+    config.rx_buffer_size = 2048;
+    const esp_err_t usbResult = usb_serial_jtag_driver_install(&config);
+    usbReady_ = usbResult == ESP_OK;
+    if (!usbReady_) ESP_LOGW(kTag, "USB Serial/JTAG unavailable: %s", esp_err_to_name(usbResult));
+#endif
     const BaseType_t result = xTaskCreate(taskEntry, "hlp_protocol", 7168, this, 6, nullptr);
     ESP_RETURN_ON_FALSE(result == pdPASS, ESP_ERR_NO_MEM, kTag, "Protocol task allocation failed");
     return ESP_OK;
@@ -36,36 +48,72 @@ void HlpProtocol::taskEntry(void *context) {
 }
 
 void HlpProtocol::frameEntry(const char *line, size_t length, void *context) {
-    static_cast<HlpProtocol *>(context)->handleFrame(line, length);
+    static_cast<HlpProtocol *>(context)->handleFrame(Link::Ble, line, length);
 }
 
-void HlpProtocol::sendEntry(const char *line, void *) {
+void HlpProtocol::usbFrameEntry(const char *line, size_t length, void *context) {
+    static_cast<HlpProtocol *>(context)->handleFrame(Link::Usb, line, length);
+}
+
+void HlpProtocol::sendEntry(const char *line, void *context) {
+    const auto link = static_cast<HlpProtocol *>(context)->link_;
+    if (link == Link::Usb) {
+        const size_t length = std::strlen(line);
+        if (length > HLP_MAX_PAYLOAD) {
+            ESP_LOGW(kTag, "USB HLP TX frame too large");
+            return;
+        }
+        char frame[HLP_MAX_FRAME];
+        std::memcpy(frame, line, length);
+        frame[length] = '\n';
+        const int written = usb_serial_jtag_write_bytes(frame, length + 1, pdMS_TO_TICKS(30));
+        if (written != static_cast<int>(length + 1))
+            ESP_LOGW(kTag, "USB HLP transmit timed out");
+        return;
+    }
+    if (link != Link::Ble) return;
     const esp_err_t result = BleTransport::instance().sendLine(line);
     if (result != ESP_OK && result != ESP_ERR_INVALID_STATE)
         ESP_LOGW(kTag, "HLP transmit failed: %s", esp_err_to_name(result));
 }
 
+void HlpProtocol::beginSession(Link link) {
+    if (link_ == Link::Usb || link == Link::Usb) DeviceConfig::instance().resetSession();
+    link_ = link;
+    decoder_.resetSession();
+    lastPeerActivity_ = xTaskGetTickCount();
+    HudState state{};
+    state.connected = link != Link::None;
+    state.usbSerial = link == Link::Usb;
+    HudStateStore::instance().publish(state);
+}
+
 void HlpProtocol::run() {
     BleEvent event;
+    uint8_t usbChunk[HLP_MAX_FRAME];
+    TickType_t lastUsbRead = 0;
+    const TickType_t pollInterval = pdMS_TO_TICKS(usbReady_ ? 20 : 100);
     for (;;) {
-        if (BleTransport::instance().receive(event, pdMS_TO_TICKS(100))) {
+        if (BleTransport::instance().receive(event, pollInterval)) {
             switch (event.kind) {
-                case BleEventKind::Connected: {
-                    HudState state{}; state.connected = true;
-                    HudStateStore::instance().publish(state);
-                    lastPeerActivity_ = xTaskGetTickCount();
-                    break;
-                }
-                case BleEventKind::Disconnected: {
-                    decoder_.resetSession();
+                case BleEventKind::Connected:
                     hlp_receiver_init(&receiver_, frameEntry, this);
-                    HudStateStore::instance().publish(HudState{});
+                    hlp_receiver_init(&usbReceiver_, usbFrameEntry, this);
+                    lastOversized_ = lastMalformedUtf8_ = 0;
+                    beginSession(Link::Ble);
                     break;
-                }
+                case BleEventKind::Disconnected:
+                    if (link_ == Link::Ble) beginSession(Link::None);
+                    break;
                 case BleEventKind::NotificationsEnabled:
-                    sendDeviceDeclaration();
+                    if (link_ == Link::Ble) {
+                        // Allow Android to raise its ATT MTU before sending the declaration.
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                        sendDeviceDeclaration();
+                    }
                     break;
                 case BleEventKind::Data:
+                    if (link_ != Link::Ble) break;
                     hlp_receiver_feed(&receiver_, event.bytes, event.length);
                     if (receiver_.oversized != lastOversized_) {
                         lastOversized_ = receiver_.oversized;
@@ -78,9 +126,24 @@ void HlpProtocol::run() {
                     break;
             }
         }
+        const TickType_t now = xTaskGetTickCount();
+        if (link_ == Link::Usb && now - lastPeerActivity_ >= kStaleTimeout) {
+            beginSession(Link::None);
+            hlp_receiver_init(&usbReceiver_, usbFrameEntry, this);
+        }
+        if (usbReady_) {
+            if ((usbReceiver_.length || usbReceiver_.overflow) && now - lastUsbRead >= kStaleTimeout)
+                hlp_receiver_init(&usbReceiver_, usbFrameEntry, this);
+            const int count = usb_serial_jtag_read_bytes(usbChunk, sizeof(usbChunk), 0);
+            if (count > 0 && link_ != Link::Ble && !BleTransport::instance().connected()) {
+                lastUsbRead = now;
+                hlp_receiver_feed(&usbReceiver_, usbChunk, static_cast<size_t>(count));
+            }
+        }
+
         HudState current = HudStateStore::instance().snapshot();
-        if (current.connected && current.hasProducerState && lastPeerActivity_ != 0 &&
-            xTaskGetTickCount() - lastPeerActivity_ > kStaleTimeout) {
+        const TickType_t lastUpdate = link_ == Link::Usb ? lastStateUpdate_ : lastPeerActivity_;
+        if (current.hasProducerState && xTaskGetTickCount() - lastUpdate > kStaleTimeout) {
             current.hasProducerState = false;
             current.signalStale = true;
             HudStateStore::instance().publish(current);
@@ -89,9 +152,8 @@ void HlpProtocol::run() {
     }
 }
 
-void HlpProtocol::handleFrame(const char *line, size_t length) {
+void HlpProtocol::handleFrame(Link source, const char *line, size_t length) {
     if (length == 0) return;
-    lastPeerActivity_ = xTaskGetTickCount();
     cJSON *root = cJSON_ParseWithLength(line, length);
     if (!root || !cJSON_IsObject(root)) {
         if (root) cJSON_Delete(root);
@@ -107,9 +169,24 @@ void HlpProtocol::handleFrame(const char *line, size_t length) {
         return;
     }
 
+    const bool ping = std::strcmp(type->valuestring, "ping") == 0;
+    const bool hi = std::strcmp(type->valuestring, "hi") == 0;
+    if (source == Link::Usb) {
+        const bool probe = std::strcmp(type->valuestring, "probe") == 0;
+        if (probe || (link_ == Link::None && (ping || hi))) {
+            beginSession(Link::Usb);
+            sendDeviceDeclaration();
+        }
+        if (probe || link_ != Link::Usb) {
+            cJSON_Delete(root);
+            return;
+        }
+    }
+    lastPeerActivity_ = xTaskGetTickCount();
+
     // Heartbeat takes precedence over all configuration, decoding, and UI work.
-    if (std::strcmp(type->valuestring, "ping") == 0) {
-        sendEntry("{\"v\":1,\"t\":\"pong\"}", nullptr);
+    if (ping) {
+        sendEntry("{\"v\":1,\"t\":\"pong\"}", this);
         cJSON_Delete(root);
         return;
     }
@@ -126,7 +203,7 @@ void HlpProtocol::handleFrame(const char *line, size_t length) {
 
     HudState state = HudStateStore::instance().snapshot();
     bool changed = false;
-    if (std::strcmp(type->valuestring, "hi") == 0) {
+    if (hi) {
         const cJSON *app = cJSON_GetObjectItemCaseSensitive(root, "app");
         const cJSON *appVersion = cJSON_GetObjectItemCaseSensitive(root, "appv");
         const cJSON *rate = cJSON_GetObjectItemCaseSensitive(root, "rate");
@@ -135,30 +212,34 @@ void HlpProtocol::handleFrame(const char *line, size_t length) {
                  cJSON_IsString(appVersion) ? appVersion->valuestring : "(missing)",
                  cJSON_IsNumber(rate) ? rate->valueint : -1);
         changed = decoder_.handleHi(root, state);
-        (void)DeviceConfig::instance().handleMessage(root, sendEntry, nullptr);
+        (void)DeviceConfig::instance().handleMessage(root, sendEntry, this);
     } else if (std::strcmp(type->valuestring, "s") == 0) {
         changed = decoder_.decodeState(root, state);
-        if (changed && (++stateUpdates_ % 100U) == 0)
-            ESP_LOGI(kTag, "Applied %lu state snapshots", static_cast<unsigned long>(stateUpdates_));
+        if (changed) {
+            lastStateUpdate_ = xTaskGetTickCount();
+            if ((++stateUpdates_ % 100U) == 0)
+                ESP_LOGI(kTag, "Applied %lu state snapshots", static_cast<unsigned long>(stateUpdates_));
+        }
     } else if (std::strcmp(type->valuestring, "bye") == 0) {
         const cJSON *reason = cJSON_GetObjectItemCaseSensitive(root, "reason");
         ESP_LOGW(kTag, "Peer sent bye: reason=%s",
                  cJSON_IsString(reason) ? reason->valuestring : "(not supplied)");
-        state.hasProducerState = false;
-        changed = true;
+        if (source == Link::Usb) beginSession(Link::None);
+        else {
+            state.hasProducerState = false;
+            changed = true;
+        }
     } else {
-        (void)DeviceConfig::instance().handleMessage(root, sendEntry, nullptr);
+        (void)DeviceConfig::instance().handleMessage(root, sendEntry, this);
     }
-    if (changed) HudStateStore::instance().publish(state);
+    if (changed) {
+        state.usbSerial = source == Link::Usb;
+        HudStateStore::instance().publish(state);
+    }
     cJSON_Delete(root);
 }
 
 void HlpProtocol::sendDeviceDeclaration() {
-    // Android requests a larger ATT MTU immediately after subscribing. Give
-    // that procedure a brief chance to complete so the declaration is sent in
-    // two large notifications instead of a burst of 20-byte fragments. This
-    // remains well inside HLP's 500 ms declaration window.
-    vTaskDelay(pdMS_TO_TICKS(150));
     constexpr char declaration[] =
         "{\"v\":1,\"t\":\"dev\",\"name\":\"LILYGO T-Display-S3\",\"fw\":\""
         WAZE_HUD_FIRMWARE_VERSION "\","
@@ -166,9 +247,12 @@ void HlpProtocol::sendDeviceDeclaration() {
         "\"can\":[\"speed\",\"limit\",\"turn\",\"lanes\",\"street\",\"eta\",\"avgzone\",\"alerts\"],"
         "\"want\":{\"rate\":4,\"fields\":[\"nav\",\"spd\",\"lim\",\"min\",\"over\",\"trn\",\"trn2\","
         "\"dst\",\"exit\",\"lan\",\"st\",\"st2\",\"eta\",\"rmin\",\"rm\",\"rkm\",\"avg\",\"avgL\",\"avgR\","
-        "\"avgP\",\"alr\",\"alrD\",\"alrV\",\"alrS\",\"alrM\",\"alrs\"]},\"transport\":\"ble\"}";
-    static_assert(sizeof(declaration) <= HLP_MAX_FRAME, "dev declaration exceeds HLP frame limit");
-    sendEntry(declaration, nullptr);
+        "\"avgP\",\"alr\",\"alrD\",\"alrV\",\"alrS\",\"alrM\",\"alrs\"]},\"transport\":\"%s\"}";
+    static_assert(sizeof(declaration) + sizeof("ble") - sizeof("%s") <= HLP_MAX_FRAME,
+                  "dev declaration exceeds HLP frame limit");
+    char frame[HLP_MAX_FRAME];
+    std::snprintf(frame, sizeof(frame), declaration, link_ == Link::Usb ? "usb" : "ble");
+    sendEntry(frame, this);
     ESP_LOGI(kTag, "Sent HLP dev declaration requesting 4 Hz");
 }
 

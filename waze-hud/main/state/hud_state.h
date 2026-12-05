@@ -141,6 +141,7 @@ struct LaneState {
 // populated by the HLP/1 decoder without a normative wire field.
 struct HudState {
     bool connected{false};
+    bool usbSerial{false};
     bool signalStale{false};
     bool hasProducerState{false};
     bool navigationActive{false};

@@ -1,5 +1,13 @@
 menu "Waze HUD firmware"
 
+config WAZE_HUD_USB_SERIAL
+    bool "Receive HLP/1 over USB Serial/JTAG"
+    depends on USJ_ENABLE_USB_SERIAL_JTAG && !ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED && !ESP_CONSOLE_USB_CDC
+    default y
+    help
+      Reserve the USB serial stream for HLP. Choose UART0 for the console
+      and disable the secondary USB console to enable this option.
+
 config WAZE_HUD_MOCK_MODE
     bool "Enable renderer mock mode"
     default n

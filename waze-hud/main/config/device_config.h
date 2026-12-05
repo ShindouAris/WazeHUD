@@ -8,9 +8,10 @@
 namespace waze_hud {
 
 enum class UiTheme : uint8_t { Auto, Day, Night };
-enum class DisplayMode : uint8_t { CurrentSpeed, SpeedLimitOnly };
+enum class DisplayMode : uint8_t { CurrentSpeed = 0, LargeSpeedLimit = 1, Portrait = 2 };
 
 struct DeviceSettings {
+    static constexpr uint32_t kSchemaRevision = 8;
     uint8_t brightness{70};
     UiTheme theme{UiTheme::Auto};
     DisplayMode displayMode{DisplayMode::CurrentSpeed};
@@ -20,7 +21,7 @@ struct DeviceSettings {
     int8_t overspeedOffsetKmh{0};
     int8_t offsetX{0};
     int8_t offsetY{0};
-    uint32_t revision{6};
+    uint32_t revision{kSchemaRevision};
 };
 
 using HlpSendLine = void (*)(const char *line, void *context);
@@ -32,6 +33,7 @@ public:
     esp_err_t init();
     DeviceSettings snapshot() const;
     esp_err_t toggleRotation();
+    void resetSession();
     bool handleMessage(const cJSON *root, HlpSendLine send, void *context);
     void publishSchema(HlpSendLine send, void *context);
 

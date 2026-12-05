@@ -5,5 +5,5 @@ source = (Path(__file__).resolve().parents[1] / "main/display/hud_renderer.cpp")
 render = source[source.index("void HudRenderer::render(const HudState"):]
 startup = render[:render.index("firstFrame_ = false;")]
 assert "setBrightness(settings.brightness)" in startup, "Backlight stays at startup duty=0"
-assert "setOrientation(settings.mirrorHud, settings.rotateDisplay)" in startup, "Display orientation is not applied"
+assert "setOrientation(settings.mirrorHud, settings.rotateDisplay, portrait)" in startup, "Display orientation is not applied"
 print("PASS: brightness and orientation applied before first-frame acknowledgement")

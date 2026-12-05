@@ -14,7 +14,7 @@ namespace {
 constexpr char kTag[] = "CONFIG";
 constexpr char kNamespace[] = "hud_cfg";
 constexpr int kItemCount = 9;
-constexpr uint32_t kSchemaRevision = 6;
+constexpr uint32_t kSchemaRevision = DeviceSettings::kSchemaRevision;
 
 bool validBrightness(int value) {
     return value >= 10 && value <= 100 && ((value - 10) % 5) == 0;
@@ -129,7 +129,7 @@ esp_err_t DeviceConfig::init() {
     if (nvs_get_u8(nvs, "theme", &byte) == ESP_OK && byte <= static_cast<uint8_t>(UiTheme::Night))
         active_.theme = static_cast<UiTheme>(byte);
     if (nvs_get_u8(nvs, "display", &byte) == ESP_OK &&
-        byte <= static_cast<uint8_t>(DisplayMode::SpeedLimitOnly))
+        byte <= static_cast<uint8_t>(DisplayMode::Portrait))
         active_.displayMode = static_cast<DisplayMode>(byte);
     if (nvs_get_u8(nvs, "street", &byte) == ESP_OK) active_.showStreet = byte != 0;
     if (nvs_get_u8(nvs, "mirror", &byte) == ESP_OK) active_.mirrorHud = byte != 0;
@@ -179,8 +179,8 @@ esp_err_t DeviceConfig::toggleRotation() {
     taskENTER_CRITICAL(&lock_);
     active_ = candidate;
     taskEXIT_CRITICAL(&lock_);
-    ESP_LOGI(kTag, "Display rotation changed to %s, revision %lu",
-             candidate.rotateDisplay ? "USB-right" : "USB-left",
+    ESP_LOGI(kTag, "Display 180-degree rotation %s, revision %lu",
+             candidate.rotateDisplay ? "on" : "off",
              static_cast<unsigned long>(candidate.revision));
     HudStateStore::instance().refresh();
     return ESP_OK;
@@ -213,14 +213,12 @@ void DeviceConfig::publishSchema(HlpSendLine send, void *context) {
     }
     sendJson(root, send, context);
 
-    root = schemaItem(settings.revision, "display_mode", "selection", "Kieu hien thi");
-    cJSON_AddStringToObject(root, "value",
-                            settings.displayMode == DisplayMode::SpeedLimitOnly
-                                ? "speed_limit_only" : "current_speed");
+    root = schemaItem(settings.revision, "display_mode", "selection", "Kiểu hiển thị");
+    const char *displayValues[] = {"current_speed", "speed_limit_only", "portrait"};
+    const char *displayLabels[] = {"Hiện cả tốc độ", "Hiển thị to ô tốc độ", "Màn hình dọc"};
+    cJSON_AddStringToObject(root, "value", displayValues[static_cast<uint8_t>(settings.displayMode)]);
     cJSON *displayOptions = cJSON_AddArrayToObject(root, "options");
-    const char *displayValues[] = {"current_speed", "speed_limit_only"};
-    const char *displayLabels[] = {"Hiện cả tốc độ", "Chỉ giới hạn tốc độ"};
-    for (int i = 0; i < 2; ++i) {
+    for (std::size_t i = 0; i < sizeof(displayValues) / sizeof(*displayValues); ++i) {
         cJSON *option = cJSON_CreateObject();
         cJSON_AddStringToObject(option, "value", displayValues[i]);
         cJSON_AddStringToObject(option, "label", displayLabels[i]);
@@ -234,7 +232,7 @@ void DeviceConfig::publishSchema(HlpSendLine send, void *context) {
     root = schemaItem(settings.revision, "mirror_hud", "toggle", "Phản chiếu HUD");
     cJSON_AddBoolToObject(root, "value", settings.mirrorHud); sendJson(root, send, context);
 
-    root = schemaItem(settings.revision, "rotate_display", "toggle", "Xoay 180 độ (USB bên phải)");
+    root = schemaItem(settings.revision, "rotate_display", "toggle", "Xoay 180 độ (đổi đầu USB)");
     cJSON_AddBoolToObject(root, "value", settings.rotateDisplay); sendJson(root, send, context);
 
     root = schemaItem(settings.revision, "overspeed_offset", "slider", "Ngưỡng cảnh báo tốc độ");
@@ -253,6 +251,11 @@ void DeviceConfig::publishSchema(HlpSendLine send, void *context) {
 
     root = envelope("cfg_end"); cJSON_AddNumberToObject(root, "rev", settings.revision); sendJson(root, send, context);
     ESP_LOGI(kTag, "Published device configuration revision %lu", static_cast<unsigned long>(settings.revision));
+}
+
+void DeviceConfig::resetSession() {
+    pending = {};
+    lastTransaction = 0;
 }
 
 bool DeviceConfig::handleMessage(const cJSON *root, HlpSendLine send, void *context) {
@@ -304,7 +307,9 @@ bool DeviceConfig::handleMessage(const cJSON *root, HlpSendLine send, void *cont
             if (valid && std::strcmp(value->valuestring, "current_speed") == 0)
                 pending.draft.displayMode = DisplayMode::CurrentSpeed;
             else if (valid && std::strcmp(value->valuestring, "speed_limit_only") == 0)
-                pending.draft.displayMode = DisplayMode::SpeedLimitOnly;
+                pending.draft.displayMode = DisplayMode::LargeSpeedLimit;
+            else if (valid && std::strcmp(value->valuestring, "portrait") == 0)
+                pending.draft.displayMode = DisplayMode::Portrait;
             else valid = false;
         } else if (std::strcmp(id->valuestring, "mirror_hud") == 0) {
             bit = 1U << 5; valid = cJSON_IsBool(value); if (valid) pending.draft.mirrorHud = cJSON_IsTrue(value);

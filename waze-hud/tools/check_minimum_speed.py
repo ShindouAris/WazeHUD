@@ -9,7 +9,9 @@ declaration = protocol.split("constexpr char declaration[] =", 1)[1].split(";", 
 declaration = declaration.replace("WAZE_HUD_FIRMWARE_VERSION", '"test"')
 message = json.loads("".join(json.loads(token) for token in re.findall(r'"(?:\\.|[^"\\])*"', declaration)))
 assert "min" in message["want"]["fields"], "Minimum speed is decoded but never requested from producer"
-assert len(json.dumps(message, separators=(",", ":")).encode()) + 1 <= 512
+for transport in ("ble", "usb"):
+    message["transport"] = transport
+    assert len(json.dumps(message, separators=(",", ":")).encode()) + 1 <= 512
 source = (main / "protocol/hlp_decoder.cpp").read_text(encoding="utf-8")
 assert 'cJSON_GetObjectItemCaseSensitive(root, "min")' in source
 assert "decoded.minimumSpeedKmh" in source

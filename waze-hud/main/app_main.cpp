@@ -131,10 +131,9 @@ void uiTask(void *) {
     renderer.render(state, DeviceConfig::instance().snapshot(), SystemStatus::instance().snapshot());
     ESP_LOGI(kTag, "Initial UI frame rendered");
     for (;;) {
-        const TickType_t timeout = renderer.animationActive() ? pdMS_TO_TICKS(80) : portMAX_DELAY;
-        if (HudStateStore::instance().receive(state, timeout))
-            renderer.render(state, DeviceConfig::instance().snapshot(), SystemStatus::instance().snapshot());
-        else if (renderer.animationActive())
+        const uint32_t intervalMs = renderer.refreshIntervalMs();
+        const TickType_t timeout = intervalMs ? pdMS_TO_TICKS(intervalMs) : portMAX_DELAY;
+        if (HudStateStore::instance().receive(state, timeout) || intervalMs != 0)
             renderer.render(state, DeviceConfig::instance().snapshot(), SystemStatus::instance().snapshot());
     }
 }
