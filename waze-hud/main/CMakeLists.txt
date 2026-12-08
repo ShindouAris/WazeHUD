@@ -10,6 +10,7 @@ idf_component_register(
         "display/hud_renderer.cpp"
         "display/bitmap_font.cpp"
         "assets/generated_assets.cpp"
+        "assets/cyd_display_assets.cpp"
         "config/device_config.cpp"
         "system/system_status.cpp"
     INCLUDE_DIRS "."

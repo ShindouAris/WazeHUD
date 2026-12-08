@@ -234,6 +234,14 @@ bool HlpDecoder::decodeState(const cJSON *root, HudState &state) {
         std::floor(minimumSpeed->valuedouble) == minimumSpeed->valuedouble;
     if (decoded.hasMinimumSpeed)
         decoded.minimumSpeedKmh = static_cast<int>(minimumSpeed->valuedouble);
+    const cJSON *gap = cJSON_GetObjectItemCaseSensitive(root, "gap");
+    decoded.hasGap = cJSON_IsNumber(gap) && std::isfinite(gap->valuedouble) &&
+        gap->valuedouble >= 0 && gap->valuedouble <= 999 &&
+        std::floor(gap->valuedouble) == gap->valuedouble;
+    if (decoded.hasGap) {
+        decoded.gapMeters = static_cast<int>(gap->valuedouble);
+        decoded.gapTooClose = integerOr(root, "gapW", 0) != 0;
+    }
     decoded.producerTimestamp = timestamp;
     state = decoded;
     lastTimestamp_ = timestamp;

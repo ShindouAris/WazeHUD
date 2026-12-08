@@ -1,5 +1,6 @@
 #include "display/hud_renderer.h"
 
+#include "assets/cyd_display_assets.h"
 #include "display/colors.h"
 #include "display/display_driver.h"
 #include "esp_heap_caps.h"
@@ -12,6 +13,23 @@
 namespace waze_hud {
 namespace {
 constexpr char kTag[] = "DISPLAY";
+#if CONFIG_WAZE_HUD_DISPLAY_CYD_28
+constexpr bool kCydDisplay = true;
+#else
+constexpr bool kCydDisplay = false;
+#endif
+constexpr uint16_t kDivider = colors::rgb565(43, 69, 81);
+constexpr uint16_t kRouteCyan = colors::rgb565(100, 220, 244);
+constexpr uint16_t kLightInk = colors::rgb565(236, 247, 250);
+constexpr uint16_t kSecondaryInk = colors::rgb565(151, 182, 194);
+constexpr int kEtaWidth = 65;
+
+uint16_t fadeOnBlack(uint16_t color, int opacity) {
+    const int red = ((color >> 11) * opacity + 127) / 255;
+    const int green = (((color >> 5) & 63) * opacity + 127) / 255;
+    const int blue = ((color & 31) * opacity + 127) / 255;
+    return static_cast<uint16_t>((red << 11) | (green << 5) | blue);
+}
 
 constexpr int mainY(int value) {
 #if CONFIG_WAZE_HUD_DISPLAY_CYD_28
@@ -26,7 +44,12 @@ constexpr int screenY(int value) {
 }
 
 uint16_t foreground(const DeviceSettings &settings) {
-    return settings.theme == UiTheme::Night ? colors::rgb565(220, 105, 80) : colors::Foreground;
+    if (settings.theme == UiTheme::Night) return colors::rgb565(220, 105, 80);
+    return kCydDisplay ? kLightInk : colors::Foreground;
+}
+
+uint16_t routeColor(const DeviceSettings &settings) {
+    return settings.theme == UiTheme::Night ? foreground(settings) : kRouteCyan;
 }
 
 template <typename Left, typename Right>
@@ -51,6 +74,10 @@ bool alertsChanged(const HudState &a, const HudState &b) {
     for (uint8_t i = 0; i < a.upcomingAlertCount; ++i)
         if (!(a.upcomingAlerts[i] == b.upcomingAlerts[i])) return true;
     return false;
+}
+
+bool gapChanged(const HudState &a, const HudState &b) {
+    return a.hasGap != b.hasGap || a.gapMeters != b.gapMeters || a.gapTooClose != b.gapTooClose;
 }
 
 bool guidanceChanged(const HudState &a, const HudState &b) {
@@ -88,7 +115,8 @@ bool firmwareOverspeed(const HudState &state, const DeviceSettings &settings) {
 }
 
 uint16_t alertDistanceColor(int distanceM, uint16_t normalColor) {
-    return distanceM >= 0 && distanceM < 500 ? colors::Blue : normalColor;
+    return distanceM >= 0 && distanceM < 500
+        ? (kCydDisplay ? kRouteCyan : colors::Blue) : normalColor;
 }
 
 uint16_t bleSignalColor(const SystemStatusSnapshot &status) {
@@ -151,23 +179,23 @@ void laneArrowHead(Canvas &canvas, int x, int y, int dx, int dy, uint16_t color)
 }
 
 void drawGuidanceLane(Canvas &canvas, int x, int spacing, const LaneState &lane,
-                      uint16_t foregroundColor) {
+                      uint16_t foregroundColor, uint16_t mutedColor) {
     constexpr int baseline = 40;
     constexpr int junction = 29;
     const bool selectedLane = lane.selectedMask != 0;
-    const uint16_t stemColor = selectedLane ? foregroundColor : colors::Muted;
+    const uint16_t stemColor = selectedLane ? foregroundColor : mutedColor;
     const int stemThickness = selectedLane ? 3 : 2;
     canvas.line(x, baseline, x, junction, stemColor, stemThickness);
     if (selectedLane)
         canvas.fillRect(x - spacing / 2 + 2, 47, std::max(2, spacing - 4), 2,
-                        colors::Green);
+                        foregroundColor);
 
     const int branchWidth = std::max(3, std::min(7, spacing / 2 - 2));
     for (int bit = 0; bit < 8; ++bit) {
         const uint8_t flag = static_cast<uint8_t>(1U << bit);
         if ((lane.directionMask & flag) == 0) continue;
         const bool selectedDirection = (lane.selectedMask & flag) != 0;
-        const uint16_t color = selectedDirection ? foregroundColor : colors::Muted;
+        const uint16_t color = selectedDirection ? foregroundColor : mutedColor;
         const int thickness = selectedDirection ? 3 : 2;
         int endX = x;
         int endY = 15;
@@ -360,6 +388,35 @@ void drawTrafficSeverityTicks(Canvas &canvas, int centerX, int y,
                         tick < severity ? color : colors::Muted);
 }
 
+void drawCydSpeedSign(Canvas &canvas, int centerX, int centerY, int limit,
+                      const assets::ColorBitmap &sign, const assets::BitmapFont &font,
+                      uint16_t ink = colors::Black) {
+    canvas.colorBitmap(centerX - sign.width / 2, centerY - sign.height / 2, sign);
+    char value[4] = "?";
+    if (limit > 0 && limit <= 999)
+        std::snprintf(value, sizeof(value), "%d", limit);
+    const int width = sign.width * 2 / 3;
+    canvas.fontText(centerX - width / 2, centerY - font.lineHeight / 2, value,
+                    font, ink, width, true);
+}
+
+void drawScaledNumber(Canvas &canvas, int x, int y, int width, int scale,
+                      const char *value, uint16_t color) {
+    const auto &font = assets::kNumberLarge;
+    const int textWidth = canvas.fontTextWidth(value, font);
+    if (textWidth != 0) scale = std::min(scale, (width - 2) * 100 / textWidth);
+    const int textHeight = (font.lineHeight * scale + 50) / 100;
+    canvas.fontText(x - width / 2, y - textHeight / 2, value, font, color, width, true, scale);
+}
+
+void drawScaledSpeedSign(Canvas &canvas, int x, int y, int diameter, int limit,
+                         const assets::ColorBitmap &art, uint16_t ink) {
+    canvas.scaledColorBitmap(x - diameter / 2, y - diameter / 2, diameter, art);
+    char value[5] = "?";
+    if (limit > 0 && limit <= 999) std::snprintf(value, sizeof(value), "%d", limit);
+    drawScaledNumber(canvas, x, y, diameter * 2 / 3, diameter * 9 / 10, value, ink);
+}
+
 void drawAlertIcon(Canvas &canvas, int cx, int cy, int radius, const AlertState &alert, bool dominant) {
     if (alert.kind == AlertKind::None) return;
     if (alert.kind == AlertKind::SpeedDrop) {
@@ -416,6 +473,20 @@ AlertState primaryAlert(const HudState &state) {
     return primary;
 }
 
+bool hasRightPanelContent(const HudState &state) {
+    if (state.hasGap || primaryAlert(state).kind != AlertKind::None) return true;
+    const int count = std::min<int>(state.upcomingAlertCount, 2);
+    return std::any_of(state.upcomingAlerts.begin(), state.upcomingAlerts.begin() + count,
+                       [](const AlertState &alert) { return alert.kind != AlertKind::None; });
+}
+
+int easedProgress(int position, int duration) {
+    constexpr int full = 255;
+    constexpr int scale = full * full;
+    const int progress = position * full / duration;
+    return (progress * progress * (3 * full - 2 * progress) + scale / 2) / scale;
+}
+
 // First alert that is not already shown as the primary alert.
 AlertState secondaryAlert(const HudState &state) {
     if (!state.noPassingZone)
@@ -431,6 +502,7 @@ AlertState secondaryAlert(const HudState &state) {
 }
 
 void drawRegionDividers(Canvas &canvas, const Rect &region) {
+    if (kCydDisplay) return;
     if (region.x + region.width < layout::Width)
         canvas.fillRect(region.width - 1, 0, 1, region.height, colors::Muted);
     if (region.y + region.height < layout::Height)
@@ -441,7 +513,7 @@ void formatDistance(int meters, char *output, size_t capacity) {
     if (meters < 0) { output[0] = 0; return; }
     if (meters < 1000) std::snprintf(output, capacity, "%d M", meters);
     else if (meters < 10000) std::snprintf(output, capacity, "%.1f KM", meters / 1000.0);
-    else std::snprintf(output, capacity, "%d KM", (meters + 500) / 1000);
+    else std::snprintf(output, capacity, "%d KM", meters / 1000 + (meters % 1000 >= 500));
 }
 }  // namespace
 
@@ -454,6 +526,44 @@ esp_err_t HudRenderer::init() {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+bool HudRenderer::useExpandedMain() const {
+    return kCydDisplay && !laneTargetVisible_ && lanePositionMs_ == 0;
+}
+
+bool HudRenderer::updateLaneAnimation(const HudState &state, bool enabled, bool animate, uint64_t nowMs) {
+    const bool targetVisible = enabled && state.laneCount != 0;
+    const int previousPosition = lanePositionMs_;
+    if (animate) {
+        const int elapsed = static_cast<int>(std::min<uint64_t>(nowMs - laneUpdatedAtMs_, kLaneTransitionMs));
+        const int delta = laneTargetVisible_ ? elapsed : -elapsed;
+        lanePositionMs_ = std::clamp(lanePositionMs_ + delta, 0, kLaneTransitionMs);
+    } else {
+        lanePositionMs_ = targetVisible ? kLaneTransitionMs : 0;
+    }
+    laneUpdatedAtMs_ = nowMs;
+    laneTargetVisible_ = targetVisible;
+    if (targetVisible) {
+        guidanceLanes_ = state.lanes;
+        guidanceLaneCount_ = std::min<uint8_t>(state.laneCount, guidanceLanes_.size());
+        guidanceEta_ = state.eta;
+    }
+    return lanePositionMs_ != previousPosition;
+}
+
+bool HudRenderer::updateSpeedAreaAnimation(bool wide, bool animate, uint64_t nowMs) {
+    const int previousPosition = speedAreaPositionMs_;
+    if (animate) {
+        const int elapsed = static_cast<int>(std::min<uint64_t>(nowMs - speedAreaUpdatedAtMs_, kSpeedAreaTransitionMs));
+        const int delta = speedAreaTargetWide_ ? elapsed : -elapsed;
+        speedAreaPositionMs_ = std::clamp(speedAreaPositionMs_ + delta, 0, kSpeedAreaTransitionMs);
+    } else {
+        speedAreaPositionMs_ = wide ? kSpeedAreaTransitionMs : 0;
+    }
+    speedAreaUpdatedAtMs_ = nowMs;
+    speedAreaTargetWide_ = wide;
+    return speedAreaPositionMs_ != previousPosition;
 }
 
 void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
@@ -469,14 +579,28 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
     clockActive_ = state.connected && state.hasProducerState && currentClockSecond != INT64_MIN;
     const bool streetChanged = firstFrame_ || !sameText(state.currentStreet, previous_.currentStreet);
     const bool noNavigation = settings.speedDisplayMode == SpeedDisplayMode::NoNavigation;
+    const bool guidanceEnabled = kCydDisplay && !noNavigation && !systemStatus.visible &&
+                              state.connected && state.hasProducerState;
+    const bool animateGuidance = guidanceEnabled && !firstFrame_ && !previousSystemStatus_.visible &&
+                                 previous_.connected && previous_.hasProducerState &&
+                                 previousSettings_.speedDisplayMode != SpeedDisplayMode::NoNavigation;
+    const uint64_t nowMs = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    const bool wasExpanded = useExpandedMain();
+    const bool guidanceFrameChanged = updateLaneAnimation(state, guidanceEnabled, animateGuidance, nowMs);
+    const bool animateSpeedArea = animateGuidance &&
+                                  settings.speedDisplayMode == previousSettings_.speedDisplayMode;
+    const bool speedAreaChanged = updateSpeedAreaAnimation(
+        guidanceEnabled && !hasRightPanelContent(state), animateSpeedArea, nowMs);
+    const bool expandedMain = !noNavigation && useExpandedMain();
+    const bool mainLayoutChanged = guidanceEnabled && wasExpanded != expandedMain;
+    const int streetInset = expandedMain && state.eta[0] != 0 ? kEtaWidth : 0;
     const int availableStreetWidth = noNavigation ? layout::V3Street.width - 10
-        : currentClockMinute != INT64_MIN ? 248 : 310;
+        : (currentClockMinute != INT64_MIN ? 248 : 310) - streetInset;
     Canvas metrics(buffer_, layout::Street.width, layout::Street.height);
     const int streetWidth = settings.showStreet
         ? metrics.fontTextWidth(displayStreet(state), assets::kTextMedium) : 0;
     const bool shouldMarquee = state.connected && state.hasProducerState && settings.showStreet &&
                                streetWidth > availableStreetWidth;
-    const uint64_t nowMs = static_cast<uint64_t>(esp_timer_get_time() / 1000);
     if (!shouldMarquee) {
         marqueeActive_ = false;
         marqueeOffset_ = 0;
@@ -524,7 +648,9 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
     const bool systemStatusChanged = firstFrame_ || systemStatus != previousSystemStatus_;
     const bool limitPrimary = settings.speedDisplayMode == SpeedDisplayMode::LimitPrimary;
     auto renderSpeedArea = [&]() {
-        if (limitPrimary) {
+        if (guidanceEnabled) {
+            renderCydSpeedArea(state, settings, systemStatus);
+        } else if (limitPrimary) {
             renderRegion(layout::SpeedCluster,state,settings,systemStatus);
         } else {
             renderRegion(layout::Speed,state,settings,systemStatus);
@@ -540,8 +666,9 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
         }
         renderRegion(layout::Maneuver,state,settings,systemStatus);
         renderSpeedArea();
-        renderRegion(layout::Alerts,state,settings,systemStatus);
-        renderRegion(layout::Guidance,state,settings,systemStatus);
+        if (!guidanceEnabled) renderRegion(layout::Alerts,state,settings,systemStatus);
+        if (!expandedMain || systemStatus.visible || !state.connected || !state.hasProducerState)
+            renderRegion(layout::Guidance,state,settings,systemStatus);
         renderRegion(layout::Street,state,settings,systemStatus);
     };
     if (systemStatus.visible) {
@@ -555,7 +682,8 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
     }
     const bool systemStatusClosed = previousSystemStatus_.visible;
     bool streetRendered = false;
-    if (systemStatusClosed || statusChanged || configChanged || !state.connected || !state.hasProducerState) {
+    if (systemStatusClosed || statusChanged || configChanged || mainLayoutChanged ||
+        !state.connected || !state.hasProducerState) {
         renderAll();
         streetRendered = true;
     } else if (noNavigation) {
@@ -574,8 +702,10 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
         if (alertsChanged(state, previous_)) {
             renderRegion(layout::V3Alert,state,settings,systemStatus);
             renderRegion(layout::V3NextAlert,state,settings,systemStatus);
-        } else if (systemStatusChanged) {
-            renderRegion(layout::V3Alert,state,settings,systemStatus);
+        } else {
+            if (systemStatusChanged) renderRegion(layout::V3Alert,state,settings,systemStatus);
+            if (gapChanged(state, previous_))
+                renderRegion(layout::V3NextAlert,state,settings,systemStatus);
         }
         if (streetChanged || settings.showStreet != previousSettings_.showStreet ||
             marqueeFrameChanged) {
@@ -591,25 +721,32 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
         const bool limitChanged = state.speedLimitKmh != previous_.speedLimitKmh ||
                                   state.hasMinimumSpeed != previous_.hasMinimumSpeed ||
                                   state.minimumSpeedKmh != previous_.minimumSpeedKmh;
-        if (limitPrimary) {
-            if (speedChanged || limitChanged)
-                renderRegion(layout::SpeedCluster,state,settings,systemStatus);
+        const bool changedAlerts = alertsChanged(state, previous_) || gapChanged(state, previous_);
+        if (guidanceEnabled) {
+            if (speedChanged || limitChanged || changedAlerts || speedAreaChanged || systemStatusChanged)
+                renderSpeedArea();
         } else {
-            if (speedChanged) renderRegion(layout::Speed,state,settings,systemStatus);
-            if (limitChanged) renderRegion(layout::Limits,state,settings,systemStatus);
+            if (limitPrimary) {
+                if (speedChanged || limitChanged)
+                    renderRegion(layout::SpeedCluster,state,settings,systemStatus);
+            } else {
+                if (speedChanged) renderRegion(layout::Speed,state,settings,systemStatus);
+                if (limitChanged) renderRegion(layout::Limits,state,settings,systemStatus);
+            }
+            if (changedAlerts) renderRegion(layout::Alerts,state,settings,systemStatus);
         }
-        const bool changedAlerts = alertsChanged(state, previous_);
-        if (changedAlerts) renderRegion(layout::Alerts,state,settings,systemStatus);
-        if (guidanceChanged(state, previous_))
-            renderRegion(layout::Guidance,state,settings,systemStatus);
-        if (streetChanged ||
+        const bool streetNeedsRedraw = streetChanged ||
+            (expandedMain && !sameText(state.eta, previous_.eta)) ||
             settings.showStreet != previousSettings_.showStreet ||
             currentClockMinute != renderedClockMinute_ ||
-            currentClockPhase != renderedClockPhase_ || marqueeFrameChanged) {
+            currentClockPhase != renderedClockPhase_ || marqueeFrameChanged;
+        if (!expandedMain && (guidanceFrameChanged || guidanceChanged(state, previous_)))
+            renderRegion(layout::Guidance,state,settings,systemStatus);
+        if (streetNeedsRedraw) {
             renderRegion(layout::Street,state,settings,systemStatus);
             streetRendered = true;
         }
-        if (systemStatusChanged) {
+        if (!guidanceEnabled && systemStatusChanged) {
             renderSpeedArea();
             renderRegion(layout::Alerts,state,settings,systemStatus);
         }
@@ -627,41 +764,141 @@ void HudRenderer::render(const HudState &state, const DeviceSettings &settings,
 void HudRenderer::renderRegion(const Rect &region, const HudState &state,
                                const DeviceSettings &settings,
                                const SystemStatusSnapshot &systemStatus) {
+    if (region.height == 0) return;
     anyRegionRenderedThisFrame_ = true;
-    const Rect physicalRegion = layout::physicalRect(region);
-    Canvas canvas(buffer_, physicalRegion.width, physicalRegion.height,
-                  region.width, region.height);
-    canvas.setTranslation(settings.offsetX, settings.offsetY);
-    if (systemStatus.visible) renderSystemStatus(canvas, region, systemStatus, settings);
-    else if (!state.connected || !state.hasProducerState) renderStatus(canvas, region, state, settings);
-    else if (sameRegion(region, layout::Maneuver)) renderManeuver(canvas,state,settings);
-    else if (sameRegion(region, layout::SpeedCluster)) renderLimitPrimary(canvas,state,settings);
-    else if (sameRegion(region, layout::Speed)) renderSpeed(canvas,state,settings);
-    else if (sameRegion(region, layout::Limits)) renderLimits(canvas,state,settings);
-    else if (sameRegion(region, layout::Alerts)) renderAlerts(canvas,state,settings);
-    else if (sameRegion(region, layout::Guidance)) renderGuidance(canvas,state,settings);
-    else if (sameRegion(region, layout::V3Sign)) renderV3Sign(canvas,state);
-    else if (sameRegion(region, layout::V3Speed)) renderV3Speed(canvas,state,settings);
-    else if (sameRegion(region, layout::V3Alert)) renderV3Alert(canvas,state,settings,true);
-    else if (sameRegion(region, layout::V3NextAlert)) renderV3Alert(canvas,state,settings,false);
-    else if (sameRegion(region, layout::V3Bar)) renderV3Bar(canvas,state,settings);
-    else renderStreet(canvas,state,settings);
-    if (!systemStatus.visible && state.connected && state.hasProducerState &&
-        settings.speedDisplayMode == SpeedDisplayMode::NoNavigation)
-        drawRegionDividers(canvas, region);
-    if (!systemStatus.visible && state.connected && state.hasProducerState)
-        renderMainIndicators(canvas, region, systemStatus);
-    const esp_err_t result = DisplayDriver::instance().drawRegion(physicalRegion, buffer_);
-    if (result != ESP_OK) ESP_LOGE(kTag, "Dirty region (%d,%d %dx%d) failed: %s",
-                                   region.x,region.y,region.width,region.height,esp_err_to_name(result));
+    const bool activeHud = !systemStatus.visible && state.connected && state.hasProducerState;
+    const bool noNavigation = settings.speedDisplayMode == SpeedDisplayMode::NoNavigation;
+    const bool extendRegion = activeHud && !noNavigation && useExpandedMain() &&
+                              region.y == 0 && region.height == layout::MainHeight;
+
+    auto renderTile = [&](const Rect &tile) {
+        const Rect physicalRegion = layout::physicalRect(tile);
+        Canvas canvas(buffer_, physicalRegion.width, physicalRegion.height, tile.width, tile.height);
+        canvas.setTranslation(settings.offsetX, settings.offsetY + region.y - tile.y);
+        if (systemStatus.visible) renderSystemStatus(canvas, region, systemStatus, settings);
+        else if (!activeHud) renderStatus(canvas, region, state, settings);
+        else if (sameRegion(region, layout::Maneuver)) renderManeuver(canvas,state,settings);
+        else if (sameRegion(region, layout::SpeedCluster)) renderLimitPrimary(canvas,state,settings);
+        else if (sameRegion(region, layout::Speed)) renderSpeed(canvas,state,settings);
+        else if (sameRegion(region, layout::Limits)) renderLimits(canvas,state,settings);
+        else if (sameRegion(region, layout::Alerts)) renderAlerts(canvas,state,settings);
+        else if (sameRegion(region, layout::Guidance)) renderGuidance(canvas,settings);
+        else if (sameRegion(region, layout::V3Sign)) renderV3Sign(canvas,state);
+        else if (sameRegion(region, layout::V3Speed)) renderV3Speed(canvas,state,settings);
+        else if (sameRegion(region, layout::V3Alert)) renderV3Alert(canvas,state,settings,true);
+        else if (sameRegion(region, layout::V3NextAlert)) renderV3Alert(canvas,state,settings,false);
+        else if (sameRegion(region, layout::V3Bar)) renderV3Bar(canvas,state,settings);
+        else renderStreet(canvas,state,settings);
+        if (activeHud && noNavigation) drawRegionDividers(canvas, region);
+        if (activeHud) renderMainIndicators(canvas, region, systemStatus);
+        const esp_err_t result = DisplayDriver::instance().drawRegion(physicalRegion, buffer_);
+        if (result != ESP_OK)
+            ESP_LOGE(kTag, "Dirty region (%d,%d %dx%d) failed: %s",
+                     tile.x, tile.y, tile.width, tile.height, esp_err_to_name(result));
+    };
+
+    Rect extended = region;
+    if (extendRegion) extended.height += layout::GuidanceHeight;
+    if (layout::regionPixels(extended) <= layout::MaxRegionPixels) {
+        renderTile(extended);
+    } else {
+        // The expanded limit-primary column uses two tiles to keep the DMA buffer size fixed.
+        renderTile(region);
+        renderTile({region.x, layout::MainHeight, region.width, layout::GuidanceHeight});
+    }
+}
+
+void HudRenderer::renderCydSpeedArea(const HudState &state, const DeviceSettings &settings,
+                                     const SystemStatusSnapshot &systemStatus) {
+    const int progress = easedProgress(speedAreaPositionMs_, kSpeedAreaTransitionMs);
+    const int boundary = layout::Alerts.x + (layout::Alerts.width * progress + 127) / 255;
+    const int height = layout::MainHeight + (useExpandedMain() ? layout::GuidanceHeight : 0);
+    const auto paintColumn = [&](int left, int width, bool alerts) {
+        if (width <= 0) return;
+        const int rowsPerTile = layout::MaxRegionPixels / width;
+        const Rect column{static_cast<int16_t>(left), 0, static_cast<int16_t>(width), static_cast<int16_t>(height)};
+        for (int top = 0; top < height; top += rowsPerTile) {
+            const int rows = std::min(rowsPerTile, height - top);
+            const Rect tile{column.x, static_cast<int16_t>(top), column.width, static_cast<int16_t>(rows)};
+            Canvas canvas(buffer_, width, rows);
+            canvas.setTranslation(settings.offsetX, settings.offsetY - top);
+            if (alerts)
+                renderAlerts(canvas, state, settings);
+            else
+                drawCydSpeedArea(canvas, state, settings, progress);
+            renderMainIndicators(canvas, column, systemStatus, true);
+            const esp_err_t result = DisplayDriver::instance().drawRegion(tile, buffer_);
+            if (result != ESP_OK)
+                ESP_LOGE(kTag, "Speed area (%d,%d %dx%d) failed: %s",
+                         tile.x, tile.y, tile.width, tile.height, esp_err_to_name(result));
+        }
+    };
+    anyRegionRenderedThisFrame_ = true;
+    paintColumn(layout::Speed.x, boundary - layout::Speed.x, false);
+    paintColumn(boundary, layout::Width - boundary, true);
+}
+
+void HudRenderer::drawCydSpeedArea(Canvas &canvas, const HudState &state, const DeviceSettings &settings,
+                                   int progress) {
+    canvas.clear(colors::Panel);
+    const bool expanded = useExpandedMain();
+    const bool limitPrimary = settings.speedDisplayMode == SpeedDisplayMode::LimitPrimary;
+    const bool haveLimit = state.speedLimitKmh > 0;
+    const bool haveMinimum = state.hasMinimumSpeed;
+    const auto mix = [progress](int compact, int wide) {
+        return (compact * (255 - progress) + wide * progress + 127) / 255;
+    };
+
+    const int limitX = limitPrimary ? mix(60, 76) : mix(110, haveMinimum ? 131 : 161);
+    const int limitY = limitPrimary ? mix(expanded ? 67 : 57, expanded ? 88 : 71)
+                                   : mix(expanded ? 70 : haveMinimum ? 58 : 66, expanded ? 74 : 58);
+    const int limitSize = limitPrimary ? mix(110, expanded ? 148 : 134) : mix(60, 86);
+    if (haveLimit) {
+        const auto &art = limitSize == 60 ? assets::kCydCurrentLimitCompact
+            : limitSize == 110 ? assets::kCydCurrentLimitPrimary : assets::kCydCurrentLimitWide;
+        drawScaledSpeedSign(canvas, limitX, limitY, limitSize, state.speedLimitKmh, art, colors::Black);
+    } else if (assets::kNoSpeedCurrent.pixels && assets::kNoSpeedCurrent.alpha) {
+        const int size = mix(assets::kNoSpeedCurrent.width, limitPrimary ? 96 : 72);
+        canvas.scaledColorBitmap(limitX - size / 2, limitY - size / 2, size, assets::kNoSpeedCurrent);
+    }
+    if (haveMinimum) {
+        const int minimumX = limitPrimary ? mix(expanded ? 60 : 112, 185) : mix(110, 201);
+        const int minimumY = limitPrimary ? mix(expanded ? 156 : 119, expanded ? 139 : 82)
+                                         : mix(expanded ? 145 : 119, expanded ? 120 : 105);
+        const int minimumSize = mix(46, limitPrimary && expanded ? 66 : 62);
+        const auto &art = minimumSize == 46 ? assets::kCydMinimumLimitCompact : assets::kCydMinimumLimitWide;
+        drawScaledSpeedSign(canvas, minimumX, minimumY, minimumSize, state.minimumSpeedKmh, art, colors::White);
+    }
+
+    char speed[5];
+    std::snprintf(speed, sizeof(speed), "%d", std::clamp(adjustedSpeed(state.speedKmh, settings), 0, 999));
+    const uint16_t speedColor = firmwareOverspeed(state, settings) ? colors::Red : foreground(settings);
+    if (limitPrimary) {
+        const int compactX = !expanded && haveMinimum ? 36 : 117;
+        const int compactY = expanded ? 157 : haveMinimum ? 127 : 110;
+        const int wideY = haveMinimum ? (expanded ? 65 : 130) : (expanded ? 91 : 73);
+        const int wideScale = !expanded && haveMinimum ? 65 : 75;
+        drawScaledNumber(canvas, mix(compactX, 185), mix(compactY, wideY), mix(42, 76), mix(43, wideScale),
+                         speed, speedColor);
+    } else {
+        const bool noSigns = !haveLimit && !haveMinimum;
+        const int speedX = mix(40, noSigns ? 65 : 46);
+        const int speedY = mix(expanded ? 89 : 65, expanded ? 92 : 70);
+        const int width = mix(76, noSigns ? 108 : 84);
+        const int scale = mix(expanded ? 125 : 100, noSigns ? 156 : 130);
+        drawScaledNumber(canvas, speedX, speedY, width, scale, speed, speedColor);
+        canvas.fontText(speedX - width / 2, mix(expanded ? 125 : 99, expanded ? 133 : 107), "km/h",
+                        expanded ? assets::kTextMedium : assets::kTextSmall, colors::Muted, width, true);
+    }
 }
 
 void HudRenderer::renderMainIndicators(Canvas &canvas, const Rect &region,
-                                       const SystemStatusSnapshot &systemStatus) {
+                                       const SystemStatusSnapshot &systemStatus, bool cydSpeedArea) {
     // Battery is centered across the upper HUD. It is omitted entirely when
     // GPIO4 does not contain a plausible single-cell LiPo voltage.
     if (systemStatus.batteryPresent &&
-        (sameRegion(region, layout::Speed) || sameRegion(region, layout::Limits))) {
+        (sameRegion(region, layout::Speed) || sameRegion(region, layout::Limits) ||
+         (cydSpeedArea && region.x == layout::Speed.x))) {
         constexpr int batteryX = 134;
         const int batteryY = mainY(5);
         constexpr int batteryWidth = 20;
@@ -684,7 +921,7 @@ void HudRenderer::renderMainIndicators(Canvas &canvas, const Rect &region,
                         batteryColor, 38, false);
     }
 
-    if (sameRegion(region, layout::Alerts) || sameRegion(region, layout::V3Alert)) {
+    if (cydSpeedArea || sameRegion(region, layout::Alerts) || sameRegion(region, layout::V3Alert)) {
         // Compact Bluetooth rune and four RSSI bars in the upper-right corner.
         constexpr int bluetoothX = 303;
         const int top = mainY(2);
@@ -801,6 +1038,20 @@ void HudRenderer::renderSystemStatus(Canvas &canvas, const Rect &region,
 
 void HudRenderer::renderStatus(Canvas &canvas, const Rect &region, const HudState &state, const DeviceSettings &settings) {
     canvas.clear(colors::Background);
+    if (kCydDisplay) {
+        const int left = 119 - region.x;
+        const uint16_t accent = state.signalStale ? colors::Amber : routeColor(settings);
+        canvas.colorBitmap(13 - region.x, 70 - region.y, assets::kBootIcon);
+        canvas.fillRect(111 - region.x, 80 - region.y, 1, 79, kDivider);
+        canvas.fontText(left, 79 - region.y, "WazeHUD", assets::kTextLarge, foreground(settings), 192);
+        const char *message = state.signalStale ? "Mất tín hiệu"
+            : state.connected ? "Chờ dữ liệu" : "Chờ kết nối";
+        const char *hint = state.connected ? "Kiểm tra Waze Mod" : "Chọn WazeHUD trong Waze Mod";
+        canvas.fillCircle(left + 4, 130 - region.y, 3, accent);
+        canvas.fontText(left + 13, 119 - region.y, message, assets::kTextMedium, accent, 180);
+        canvas.fontText(left, 151 - region.y, hint, assets::kTextSmall, kSecondaryInk, 192);
+        return;
+    }
     canvas.colorBitmap(16 - region.x, screenY(25) - region.y, assets::kBootIcon);
     constexpr int copyX = 120;
     constexpr int copyWidth = 190;
@@ -817,10 +1068,23 @@ void HudRenderer::renderStatus(Canvas &canvas, const Rect &region, const HudStat
 
 void HudRenderer::renderManeuver(Canvas &canvas, const HudState &state, const DeviceSettings &settings) {
     canvas.clear(colors::Panel);
-    const uint16_t fg = foreground(settings);
+    const uint16_t fg = kCydDisplay ? routeColor(settings) : foreground(settings);
     drawManeuverIcon(canvas,state.maneuver,state.roundaboutExit,fg);
     char distance[16]; formatDistance(state.maneuverDistanceM,distance,sizeof(distance));
-    canvas.fontText(2,mainY(108),distance,assets::kTextSmall,fg,81,true);
+    if (kCydDisplay) {
+        char *unit = std::strchr(distance, ' ');
+        if (!unit) return;
+        *unit++ = 0;
+        const bool expanded = useExpandedMain();
+        const auto &preferred = expanded ? assets::kTextLarge : assets::kTextMedium;
+        const auto &font = canvas.fontTextWidth(distance, preferred) <= 75
+            ? preferred : expanded ? assets::kTextMedium : assets::kTextSmall;
+        canvas.fontText(5, expanded ? 117 : 101, distance, font, foreground(settings), 75, true);
+        canvas.fontText(5, expanded ? 148 : 124, unit,
+                        expanded ? assets::kTextMedium : assets::kTextSmall, fg, 75, true);
+    } else {
+        canvas.fontText(2, mainY(108), distance, assets::kTextSmall, fg, 81, true);
+    }
 }
 
 void HudRenderer::renderSpeed(Canvas &canvas, const HudState &state, const DeviceSettings &settings) {
@@ -828,19 +1092,29 @@ void HudRenderer::renderSpeed(Canvas &canvas, const HudState &state, const Devic
     const uint16_t color = firmwareOverspeed(state, settings) ? colors::Red : foreground(settings);
     const int effectiveSpeed = adjustedSpeed(state.speedKmh, settings);
     char speed[12]; std::snprintf(speed, sizeof(speed), "%d", std::clamp(effectiveSpeed, 0, 999));
-    canvas.fontText(2,mainY(26),speed,assets::kNumberLarge,color,canvas.width()-4,true);
-    canvas.fontText(2,mainY(90),"km/h",assets::kTextSmall,colors::Muted,canvas.width()-4,true);
+    const bool expanded = useExpandedMain();
+    const int width = canvas.width() - 4;
+    const auto &font = expanded && canvas.fontTextWidth(speed, assets::kCydCurrentSpeed) <= width
+        ? assets::kCydCurrentSpeed : assets::kNumberLarge;
+    const int speedY = expanded ? 89 - font.lineHeight / 2 : mainY(kCydDisplay ? 43 : 26);
+    canvas.fontText(2, speedY, speed, font, color, width, true);
+    canvas.fontText(2, expanded ? 125 : mainY(kCydDisplay ? 99 : 90), "km/h",
+                    expanded ? assets::kTextMedium : assets::kTextSmall, colors::Muted, width, true);
 }
 
 void HudRenderer::renderLimitPrimary(Canvas &canvas, const HudState &state,
                                      const DeviceSettings &settings) {
     canvas.clear(colors::Panel);
+    const bool expanded = useExpandedMain();
     constexpr int signX = 60;
-    constexpr int signY = 59;
+    const int signY = expanded ? 67 : kCydDisplay ? 57 : 59;
     constexpr int outerRadius = 54;
     constexpr int innerRadius = 43;
 
-    if (state.speedLimitKmh > 0) {
+    if (kCydDisplay && state.speedLimitKmh > 0) {
+        drawCydSpeedSign(canvas, signX, signY, state.speedLimitKmh,
+                         assets::kCydCurrentLimitPrimary, assets::kNumberLarge);
+    } else if (state.speedLimitKmh > 0) {
         canvas.fillCircle(signX, signY, outerRadius, colors::Red);
         canvas.fillCircle(signX, signY, innerRadius, colors::White);
         char limit[5];
@@ -855,18 +1129,75 @@ void HudRenderer::renderLimitPrimary(Canvas &canvas, const HudState &state,
                            assets::kNoSpeedCurrent);
     }
 
+    if (kCydDisplay && state.hasMinimumSpeed) {
+        drawCydSpeedSign(canvas, expanded ? signX : 112, expanded ? 156 : 119,
+                         state.minimumSpeedKmh, assets::kCydMinimumLimitCompact,
+                         assets::kNumberMedium, colors::White);
+    }
+
     const int effectiveSpeed = adjustedSpeed(state.speedKmh, settings);
     char speed[12];
     std::snprintf(speed, sizeof(speed), "%d", std::clamp(effectiveSpeed, 0, 999));
     const uint16_t speedColor = firmwareOverspeed(state, settings)
         ? colors::Red : foreground(settings);
-    canvas.fontText(96, 101, speed, assets::kNumberMedium,
-                    speedColor, 42, true);
+    const bool speedBelowSign = kCydDisplay && !expanded && state.hasMinimumSpeed;
+    canvas.fontText(speedBelowSign ? 15 : 96, expanded ? 147 : speedBelowSign ? 117 : 101,
+                    speed, assets::kNumberMedium, speedColor, 42, true);
 }
+
+namespace {
+// Lead-vehicle distance and the xADAS warning share the same glyph.
+void drawGapBadge(Canvas &canvas, int x, int y, int width, int height, const HudState &state) {
+    const uint16_t fill = state.gapTooClose ? colors::Amber : colors::Blue;
+    char value[16]; formatDistance(state.gapMeters, value, sizeof(value));
+    if (kCydDisplay) {
+        const uint16_t accent = state.gapTooClose ? colors::Amber : kRouteCyan;
+        const uint16_t numberColor = state.gapTooClose ? colors::Amber : kLightInk;
+        const auto &icon = assets::kCydLeadGap;
+        char *unit = std::strchr(value, ' ');
+        if (!unit) return;
+        *unit++ = 0;
+        canvas.fillRect(x + 4, y, width - 8, 1, kDivider);
+        if (height >= assets::kNumberLarge.lineHeight + icon.height + 4) {
+            const auto &font = std::strchr(value, '.') ||
+                               canvas.fontTextWidth(value, assets::kNumberLarge) > width - 8
+                ? assets::kCydGapNumber : assets::kNumberLarge;
+            const int contentY = y + (height - font.lineHeight - icon.height) / 2;
+            canvas.fontText(x + 4, contentY, value, font, numberColor, width - 8, true);
+            const int unitWidth = canvas.fontTextWidth(unit, assets::kTextMedium);
+            const int legendX = x + (width - icon.width - 4 - unitWidth) / 2;
+            const int legendY = contentY + font.lineHeight;
+            canvas.alphaMask(legendX, legendY, icon, accent);
+            canvas.fontText(legendX + icon.width + 4, legendY + (icon.height - assets::kTextMedium.lineHeight) / 2,
+                            unit, assets::kTextMedium, accent);
+            return;
+        }
+        const int textLeft = x + 4 + icon.width;
+        const int textWidth = width - icon.width - 8;
+        const auto &font = canvas.fontTextWidth(value, assets::kCydGapNumber) <= textWidth
+            ? assets::kCydGapNumber : assets::kTextMedium;
+        const int numberY = y + (height - font.lineHeight - assets::kTextSmall.lineHeight) / 2 + 1;
+        canvas.alphaMask(x + 4, y + (height - icon.height) / 2, icon, accent);
+        canvas.fontText(textLeft, numberY, value, font, numberColor, textWidth, true);
+        canvas.fontText(textLeft, numberY + font.lineHeight - 1, unit,
+                        assets::kTextSmall, accent, textWidth, true);
+        return;
+    }
+    canvas.fillRect(x, y, width, height, fill);
+    canvas.fontText(x, y + (height - assets::kTextMedium.lineHeight) / 2, value,
+                    assets::kTextMedium, state.gapTooClose ? colors::Black : colors::White,
+                    width, true);
+}
+}  // namespace
 
 void HudRenderer::renderLimits(Canvas &canvas, const HudState &state, const DeviceSettings &) {
     canvas.clear(colors::Panel);
-    if (state.speedLimitKmh > 0) {
+    const bool expanded = useExpandedMain();
+    const int signY = expanded ? 70 : state.hasMinimumSpeed ? 58 : 66;
+    if (kCydDisplay && state.speedLimitKmh > 0) {
+        drawCydSpeedSign(canvas, 30, signY, state.speedLimitKmh,
+                         assets::kCydCurrentLimitCompact, assets::kNumberMedium);
+    } else if (state.speedLimitKmh > 0) {
         const assets::ColorBitmap *sign = speedLimitAsset(state.speedLimitKmh, SpeedSignContext::Current);
         if (sign && sign->pixels && sign->alpha) {
             canvas.colorBitmap(30 - sign->width / 2, mainY(48) - sign->height / 2, *sign);
@@ -879,10 +1210,13 @@ void HudRenderer::renderLimits(Canvas &canvas, const HudState &state, const Devi
         }
     } else if (assets::kNoSpeedCurrent.pixels && assets::kNoSpeedCurrent.alpha) {
         canvas.colorBitmap(30 - assets::kNoSpeedCurrent.width / 2,
-                           mainY(48) - assets::kNoSpeedCurrent.height / 2,
+                           (kCydDisplay ? signY : mainY(48)) - assets::kNoSpeedCurrent.height / 2,
                            assets::kNoSpeedCurrent);
     }
-    if (state.hasMinimumSpeed) {
+    if (kCydDisplay && state.hasMinimumSpeed) {
+        drawCydSpeedSign(canvas, 30, expanded ? 145 : 119, state.minimumSpeedKmh, assets::kCydMinimumLimitCompact,
+                         assets::kNumberMedium, colors::White);
+    } else if (state.hasMinimumSpeed) {
         canvas.fillCircle(42,mainY(101),17,colors::Blue);
         char value[5]; std::snprintf(value,sizeof(value),"%d",state.minimumSpeedKmh);
         canvas.fontText(25,mainY(101)-assets::kNumberSmall.lineHeight/2,value,
@@ -893,11 +1227,15 @@ void HudRenderer::renderLimits(Canvas &canvas, const HudState &state, const Devi
 void HudRenderer::renderAlerts(Canvas &canvas, const HudState &state, const DeviceSettings &settings) {
     canvas.clear(colors::Background);
     const bool activeZone = state.noPassingZone;
+    const bool expanded = useExpandedMain();
+    const int alertOffset = expanded && !state.hasGap ? 16 : 0;
+    const int upcomingOffset = expanded ? 28 : 0;
     const AlertState primary = primaryAlert(state);
     if (primary.kind != AlertKind::None) {
-        drawAlertIcon(canvas,47,mainY(34),22,primary,true);
+        drawAlertIcon(canvas,47,mainY(kCydDisplay ? 44 : 34) + alertOffset,22,primary,true);
         char distance[16]; formatDistance(primary.distanceM,distance,sizeof(distance));
-        canvas.fontText(2,mainY(60),distance,assets::kTextSmall,
+        canvas.fontText(2,mainY(kCydDisplay ? 69 : 60) + alertOffset,distance,
+                        kCydDisplay && primary.kind != AlertKind::TrafficJam ? assets::kTextMedium : assets::kTextSmall,
                         alertDistanceColor(primary.distanceM, foreground(settings)),91,true);
         if (primary.kind == AlertKind::TrafficJam) {
             char trafficDetail[48];
@@ -908,27 +1246,33 @@ void HudRenderer::renderAlerts(Canvas &canvas, const HudState &state, const Devi
             else
                 std::snprintf(trafficDetail, sizeof(trafficDetail), "%.20s",
                               trafficSeverityLabel(primary.trafficSeverity));
-            canvas.fontText(1,mainY(78),trafficDetail,assets::kTextSmall,
+            canvas.fontText(1,mainY(kCydDisplay ? 85 : 78) + alertOffset,trafficDetail,assets::kTextSmall,
                             trafficSeverityColor(primary.trafficSeverity),93,true);
         }
     }
 
-    if (activeZone) {
+    if (state.hasGap) {
+        // Gap to the lead vehicle takes over the "next alert" slot.
+        if (expanded)
+            drawGapBadge(canvas, 3, 103, 90, 87, state);
+        else
+            drawGapBadge(canvas, 3, mainY(kCydDisplay ? 100 : 96), 90, kCydDisplay ? 41 : 40, state);
+    } else if (activeZone) {
         const AlertState upcoming = secondaryAlert(state);
         if (upcoming.kind != AlertKind::None) {
-            drawAlertIcon(canvas,47,mainY(105),13,upcoming,false);
+            drawAlertIcon(canvas,47,mainY(kCydDisplay ? 111 : 105) + upcomingOffset,13,upcoming,false);
             char distance[12]; formatDistance(upcoming.distanceM,distance,sizeof(distance));
-            canvas.fontText(24,mainY(121),distance,assets::kTextSmall,
+            canvas.fontText(24,mainY(kCydDisplay ? 127 : 121) + upcomingOffset,distance,assets::kTextSmall,
                             alertDistanceColor(upcoming.distanceM, colors::Muted),47,true);
         }
     } else {
         const uint8_t count = std::min<uint8_t>(2,state.upcomingAlertCount);
         for (uint8_t index = 0; index < count; ++index) {
-            drawAlertIcon(canvas,20 + index * 48,mainY(105),13,
+            drawAlertIcon(canvas,20 + index * 48,mainY(kCydDisplay ? 111 : 105) + upcomingOffset,13,
                           state.upcomingAlerts[index],false);
             char distance[12];
             formatDistance(state.upcomingAlerts[index].distanceM,distance,sizeof(distance));
-            canvas.fontText(index * 48,mainY(121),distance,assets::kTextSmall,
+            canvas.fontText(index * 48,mainY(kCydDisplay ? 127 : 121) + upcomingOffset,distance,assets::kTextSmall,
                             alertDistanceColor(state.upcomingAlerts[index].distanceM,
                                                colors::Muted),47,true);
         }
@@ -936,72 +1280,91 @@ void HudRenderer::renderAlerts(Canvas &canvas, const HudState &state, const Devi
 
 }
 
-void HudRenderer::renderGuidance(Canvas &canvas, const HudState &state,
-                                 const DeviceSettings &settings) {
+void HudRenderer::renderGuidance(Canvas &canvas, const DeviceSettings &settings) {
     canvas.clear(colors::Panel);
-    const uint16_t fg = foreground(settings);
-    constexpr int etaWidth = 65;
-    constexpr int laneLeft = etaWidth;
-    constexpr int laneRight = layout::Width;
+    if (lanePositionMs_ == 0 || guidanceLaneCount_ == 0) return;
 
-    canvas.fillRect(0, 0, layout::Width, 1, colors::Muted);
-    canvas.fillRect(etaWidth - 1, 4, 1, layout::GuidanceHeight - 8, colors::Muted);
+    constexpr int fullOpacity = 255;
+    constexpr int slideDistance = 24;
+    const int opacity = easedProgress(lanePositionMs_, kLaneTransitionMs);
+    const int offset = (slideDistance * (fullOpacity - opacity) + fullOpacity / 2) / fullOpacity;
+    canvas.setTranslation(settings.offsetX, settings.offsetY + offset);
+    const uint16_t fg = fadeOnBlack(routeColor(settings), opacity);
+    const uint16_t muted = fadeOnBlack(colors::Muted, opacity);
+    const uint16_t divider = fadeOnBlack(kDivider, opacity);
 
-    if (state.eta[0] != 0) {
-        canvas.fontText(0, 2, "ETA", assets::kTextSmall, colors::Muted, etaWidth - 2, true);
-        canvas.fontText(0, 21, state.eta.data(), assets::kTextMedium, fg, etaWidth - 2, true);
+    canvas.fillRect(7, 0, canvas.width() - 14, 1, divider);
+    const bool showEta = guidanceEta_[0] != 0;
+    if (showEta) {
+        canvas.fillRect(kEtaWidth - 1, 7, 1, layout::GuidanceHeight - 14, divider);
+        canvas.fontText(0, 2, "ETA", assets::kTextSmall, muted, kEtaWidth - 2, true);
+        canvas.fontText(0, 21, guidanceEta_.data(), assets::kTextMedium, fg, kEtaWidth - 2, true);
     }
-
-    const uint8_t laneCount = std::min<uint8_t>(state.laneCount, 10);
-    if (laneCount > 0) {
-        const int available = laneRight - laneLeft - 6;
-        const int spacing = std::min(24, available / static_cast<int>(laneCount));
-        const int totalWidth = spacing * static_cast<int>(laneCount);
-        const int firstX = laneLeft + (available - totalWidth) / 2 + spacing / 2 + 3;
-        for (uint8_t index = 0; index < laneCount; ++index)
-            drawGuidanceLane(canvas, firstX + index * spacing, spacing,
-                             state.lanes[index], fg);
-    }
-
+    const int start = showEta ? kEtaWidth : 0;
+    const int available = canvas.width() - start - 6;
+    const int spacing = std::min(24, available / guidanceLaneCount_);
+    const int totalWidth = spacing * guidanceLaneCount_;
+    const int firstX = start + (available - totalWidth) / 2 + spacing / 2 + 3;
+    for (uint8_t index = 0; index < guidanceLaneCount_; ++index)
+        drawGuidanceLane(canvas, firstX + index * spacing, spacing, guidanceLanes_[index], fg, muted);
 }
 
 void HudRenderer::renderStreet(Canvas &canvas, const HudState &state, const DeviceSettings &settings) {
     canvas.clear(colors::Panel);
-    const int textY = std::max(0, (canvas.height() - assets::kTextMedium.lineHeight) / 2);
     const bool noNavigation = settings.speedDisplayMode == SpeedDisplayMode::NoNavigation;
+    const bool haveEta = !noNavigation && useExpandedMain() && state.eta[0] != 0;
+    const int streetInset = haveEta ? kEtaWidth : 0;
+    const int textY = std::max(0, (canvas.height() - assets::kTextMedium.lineHeight) / 2);
     const int64_t millis = localClockMillis(state);
     const int64_t second = millis == INT64_MIN ? INT64_MIN : millis / 1000LL;
     const bool haveClock = !noNavigation && second != INT64_MIN;
     if (settings.showStreet) {
         const char *street = displayStreet(state);
         if (marqueeActive_)
-            canvas.fontText(5-marqueeOffset_,textY,street,assets::kTextMedium,
-                            foreground(settings),-1,false);
-        else
-            canvas.fontText(5,textY,street,assets::kTextMedium,foreground(settings),
-                            noNavigation ? canvas.width() - 10 : haveClock ? 248 : 310,true);
+            canvas.fontText(streetInset + 5 - marqueeOffset_, textY, street, assets::kTextMedium,
+                            foreground(settings), -1, false);
+        else {
+            const int width = noNavigation ? canvas.width() - 10 : (haveClock ? 248 : 310) - streetInset;
+            canvas.fontText(streetInset + 5, textY, street, assets::kTextMedium,
+                            foreground(settings), width, true);
+        }
+    }
+    if (haveEta) {
+        canvas.fillRect(0, -settings.offsetY, kEtaWidth, canvas.height(), colors::Panel);
+        canvas.fontText(0, textY - 10, "ETA", assets::kTextSmall,
+                        colors::Muted, kEtaWidth - 2, true);
+        canvas.fontText(0, textY + 4, state.eta.data(), assets::kTextMedium, routeColor(settings),
+                        kEtaWidth - 2, true);
+        canvas.fillRect(kEtaWidth - 1, 7, 1, canvas.height() - 14, kDivider);
     }
     if (haveClock) {
         // Clip marquee pixels before painting the independent clock column.
-        canvas.fillRect(255,0,65,layout::Street.height,colors::Panel);
+        canvas.fillRect(255, -settings.offsetY, 65, canvas.height(), colors::Panel);
+        if (kCydDisplay)
+            canvas.fillRect(256, 7, 1, canvas.height() - 14, kDivider);
         const int64_t minute = second / 60;
         const int normalizedMinute = static_cast<int>((minute % 1440 + 1440) % 1440);
         const char separator = (millis % 1000LL) < 500LL ? ':' : ' ';
         char clock[8];
         std::snprintf(clock,sizeof(clock),"%02d%c%02d",
                       normalizedMinute / 60,separator,normalizedMinute % 60);
-        canvas.fontText(260,textY,clock,assets::kTextMedium,colors::Muted,55,true);
+        canvas.fontText(260,textY,clock,assets::kTextMedium,kCydDisplay ? routeColor(settings) : colors::Muted,55,true);
     }
 }
 
 void HudRenderer::renderV3Sign(Canvas &canvas, const HudState &state) {
     canvas.clear(colors::Panel);
-    const int signX = canvas.width() / 2;
-    const int signY = canvas.height() * 9 / 20;
+    const bool paired = kCydDisplay && state.hasMinimumSpeed;
+    const int signX = paired ? 60 : canvas.width() / 2;
+    const int signY = paired ? 58 : canvas.height() * 9 / 20;
     const int outerRadius = std::min(canvas.width() / 2 - 8, signY - 8);
     const int innerRadius = outerRadius * 4 / 5;
 
-    if (state.speedLimitKmh > 0) {
+    if (kCydDisplay && state.speedLimitKmh > 0) {
+        drawCydSpeedSign(canvas, signX, signY, state.speedLimitKmh,
+                         paired ? assets::kCydCurrentLimitPrimary : assets::kCydCurrentLimitCruise,
+                         assets::kNumberLarge);
+    } else if (state.speedLimitKmh > 0) {
         canvas.fillCircle(signX, signY, outerRadius, colors::Red);
         canvas.fillCircle(signX, signY, innerRadius, colors::White);
         char limit[5];
@@ -1014,8 +1377,13 @@ void HudRenderer::renderV3Sign(Canvas &canvas, const HudState &state) {
                            assets::kNoSpeedCurrent);
     }
 
-    // Minimum-speed badge overlaps the lower-right edge of the limit sign.
-    if (state.hasMinimumSpeed) {
+    if (paired) {
+        const auto &minimum = assets::kCydMinimumLimitCruise;
+        const int x = canvas.width() - minimum.width / 2 - 5;
+        const int y = canvas.height() - minimum.height / 2 - 5;
+        drawCydSpeedSign(canvas, x, y, state.minimumSpeedKmh, minimum,
+                         assets::kNumberMedium, colors::White);
+    } else if (state.hasMinimumSpeed) {
         constexpr int radius = 24;
         const int x = canvas.width() - radius - 3;
         const int y = std::min(signY + outerRadius - radius / 2, canvas.height() - radius - 2);
@@ -1034,7 +1402,7 @@ void HudRenderer::renderV3Speed(Canvas &canvas, const HudState &state,
     const uint16_t color = firmwareOverspeed(state, settings) ? colors::Red : foreground(settings);
     const int effectiveSpeed = adjustedSpeed(state.speedKmh, settings);
     char speed[12]; std::snprintf(speed, sizeof(speed), "%d", std::clamp(effectiveSpeed, 0, 999));
-    const int speedY = canvas.height() * 9 / 20 - assets::kNumberLarge.lineHeight / 2;
+    const int speedY = canvas.height() * (kCydDisplay ? 10 : 9) / 20 - assets::kNumberLarge.lineHeight / 2;
     canvas.fontText(2,speedY,speed,assets::kNumberLarge,color,canvas.width()-4,true);
     canvas.fontText(2,speedY + assets::kNumberLarge.lineHeight + 4,"km/h",assets::kTextSmall,
                     colors::Muted,canvas.width()-4,true);
@@ -1043,6 +1411,10 @@ void HudRenderer::renderV3Speed(Canvas &canvas, const HudState &state,
 void HudRenderer::renderV3Alert(Canvas &canvas, const HudState &state,
                                 const DeviceSettings &settings, bool primary) {
     canvas.clear(colors::Panel);
+    if (!primary && state.hasGap) {
+        drawGapBadge(canvas, 2, 4, canvas.width() - 4, canvas.height() - 8, state);
+        return;
+    }
     const AlertState alert = primary ? primaryAlert(state) : secondaryAlert(state);
     if (alert.kind == AlertKind::None) return;
     char distance[16]; formatDistance(alert.distanceM,distance,sizeof(distance));
@@ -1069,12 +1441,12 @@ void HudRenderer::renderV3Bar(Canvas &canvas, const HudState &state,
     // Speed as a fraction of the limit; full red bar when over the limit.
     canvas.clear(colors::Panel);
     constexpr int marginX = 20;
-    constexpr int barHeight = 16;
+    const int barHeight = kCydDisplay ? 8 : 16;
     const int x = marginX;
     const int y = (canvas.height() - barHeight) / 2;
     const int width = canvas.width() - 2 * marginX;
     const uint16_t fg = foreground(settings);
-    canvas.fillRect(x, y, width, barHeight, fg);
+    canvas.fillRect(x, y, width, barHeight, kCydDisplay ? kDivider : fg);
     canvas.fillRect(x + 2, y + 2, width - 4, barHeight - 4, colors::Background);
     if (state.speedLimitKmh <= 0) return;
     const bool over = firmwareOverspeed(state, settings);
@@ -1082,7 +1454,7 @@ void HudRenderer::renderV3Bar(Canvas &canvas, const HudState &state,
     const int effectiveSpeed = adjustedSpeed(state.speedKmh, settings);
     const int fill = over ? inner
         : inner * std::clamp(effectiveSpeed, 0, state.speedLimitKmh) / state.speedLimitKmh;
-    canvas.fillRect(x + 3, y + 3, fill, barHeight - 6, over ? colors::Red : colors::Blue);
+    canvas.fillRect(x + 3, y + 3, fill, barHeight - 6, over ? colors::Red : kCydDisplay ? routeColor(settings) : colors::Blue);
 }
 
 namespace {
@@ -1121,7 +1493,14 @@ void HudRenderer::renderOverspeedBorder(const HudState &state, const DeviceSetti
         state.connected && state.hasProducerState &&
         (state.overSpeed || firmwareOverspeed(state, settings));
 
-    if (!isOverspeed) {
+    // Too-close gap warning reuses the border but is independent of the
+    // overspeed-border setting; overspeed (red) takes precedence over it (amber).
+    const bool isGapWarning =
+        !SystemStatus::instance().snapshot().visible &&
+        state.connected && state.hasProducerState && state.hasGap && state.gapTooClose;
+    const uint16_t borderColor = isOverspeed ? colors::Red : colors::Amber;
+
+    if (!isOverspeed && !isGapWarning) {
         if (previousBorderMask_ != 0) {
             if (previousBorderMask_ & kMaskEdgeA) drawBorderEdge(kEdgeA, 0x0000);
             if (previousBorderMask_ & kMaskEdgeB) drawBorderEdge(kEdgeB, 0x0000);
@@ -1152,11 +1531,11 @@ void HudRenderer::renderOverspeedBorder(const HudState &state, const DeviceSetti
         targetMask = 0;
     }
 
-    auto updateEdge = [this, targetMask, forceRedraw](uint8_t bit, const Rect &edge) {
+    auto updateEdge = [this, targetMask, forceRedraw, borderColor](uint8_t bit, const Rect &edge) {
         const bool shouldBeOn = (targetMask & bit) != 0;
         const bool wasOn = (previousBorderMask_ & bit) != 0;
         if (shouldBeOn != wasOn || (shouldBeOn && forceRedraw)) {
-            drawBorderEdge(edge, shouldBeOn ? colors::Red : 0x0000);
+            drawBorderEdge(edge, shouldBeOn ? borderColor : 0x0000);
         }
     };
 

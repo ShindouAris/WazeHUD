@@ -267,7 +267,8 @@ void uiTask(void *) {
              static_cast<long long>((esp_timer_get_time() - renderStartedUs) / 1000));
     for (;;) {
 #if CONFIG_WAZE_HUD_DISPLAY_CYD_28
-        const TickType_t timeout = renderer.animationActive() ? pdMS_TO_TICKS(80) : pdMS_TO_TICKS(1000);
+        const TickType_t timeout = renderer.layoutAnimationActive() ? pdMS_TO_TICKS(30)
+            : renderer.animationActive() ? pdMS_TO_TICKS(80) : pdMS_TO_TICKS(1000);
         const bool received = HudStateStore::instance().receive(state, timeout);
         settings = DeviceConfig::instance().snapshot();
         if (lightAdc && settings.autoBrightness &&
@@ -328,7 +329,7 @@ HudState baseMock() {
 void mockTask(void *) {
     ESP_LOGW(kTag, "Renderer mock mode enabled; BLE/HLP input is disabled");
     vTaskDelay(pdMS_TO_TICKS(1200));
-    constexpr uint32_t kScenarioCount = 12;
+    constexpr uint32_t kScenarioCount = 14;
     uint32_t scenario = 0;
     for (;;) {
         HudState state = baseMock();
@@ -384,6 +385,10 @@ void mockTask(void *) {
                 state.upcomingAlerts[1] = {AlertKind::Hazard, 1200, 0};
                 state.upcomingAlertCount = 2;
                 break;
+            case 12:
+                state.hasGap = true; state.gapMeters = 45; break;
+            case 13:
+                state.hasGap = true; state.gapMeters = 12; state.gapTooClose = true; break;
         }
         HudStateStore::instance().publish(state);
         ESP_LOGI(kTag, "Mock renderer scenario %lu",

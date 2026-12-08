@@ -296,10 +296,69 @@ void Canvas::alphaMask(int x, int y, const assets::AlphaMask &mask, uint16_t col
 
 void Canvas::colorBitmap(int x, int y, const assets::ColorBitmap &bitmap) {
     if (!bitmap.pixels || !bitmap.alpha) return;
-    for (uint16_t row = 0; row < bitmap.height; ++row) {
-        for (uint16_t column = 0; column < bitmap.width; ++column) {
-            const std::size_t index = static_cast<std::size_t>(row) * bitmap.width + column;
+    const int left = std::max(0, -x - translationX_);
+    const int top = std::max(0, -y - translationY_);
+    const int right = std::min<int>(bitmap.width, width_ - x - translationX_);
+    const int bottom = std::min<int>(bitmap.height, height_ - y - translationY_);
+    for (int row = top; row < bottom; ++row) {
+        for (int column = left; column < right; ++column) {
+            const int index = row * bitmap.width + column;
             alphaPixel(x + column, y + row, bitmap.pixels[index], bitmap.alpha[index]);
+        }
+    }
+}
+
+namespace {
+int samplePosition(int position, int sourceLength, int targetLength) {
+    return std::clamp((2 * position + 1) * sourceLength * 128 / targetLength - 128,
+                      0, (sourceLength - 1) * 256);
+}
+
+int interpolateSamples(int a, int b, int c, int d, int x, int y) {
+    const int top = a * (256 - x) + b * x;
+    const int bottom = c * (256 - x) + d * x;
+    return (top * (256 - y) + bottom * y + 32768) >> 16;
+}
+}  // namespace
+
+void Canvas::scaledColorBitmap(int x, int y, int size, const assets::ColorBitmap &bitmap) {
+    if (!bitmap.pixels || !bitmap.alpha || size <= 0 || !bitmap.width || !bitmap.height) return;
+    if (size == bitmap.width && size == bitmap.height) {
+        colorBitmap(x, y, bitmap);
+        return;
+    }
+    const int left = std::max(0, -x - translationX_);
+    const int top = std::max(0, -y - translationY_);
+    const int right = std::min(size, width_ - x - translationX_);
+    const int bottom = std::min(size, height_ - y - translationY_);
+    for (int row = top; row < bottom; ++row) {
+        const int sourceY = samplePosition(row, bitmap.height, size);
+        const int y0 = sourceY >> 8;
+        const int y1 = std::min(y0 + 1, bitmap.height - 1);
+        const int fractionY = sourceY & 255;
+        for (int column = left; column < right; ++column) {
+            const int sourceX = samplePosition(column, bitmap.width, size);
+            const int x0 = sourceX >> 8;
+            const int x1 = std::min(x0 + 1, bitmap.width - 1);
+            const int fractionX = sourceX & 255;
+            const int a = y0 * bitmap.width + x0;
+            const int b = y0 * bitmap.width + x1;
+            const int c = y1 * bitmap.width + x0;
+            const int d = y1 * bitmap.width + x1;
+            const uint8_t alpha = interpolateSamples(bitmap.alpha[a], bitmap.alpha[b],
+                bitmap.alpha[c], bitmap.alpha[d], fractionX, fractionY);
+            if (!alpha) continue;
+            const uint16_t p = bitmap.pixels[a], q = bitmap.pixels[b];
+            const uint16_t r = bitmap.pixels[c], s = bitmap.pixels[d];
+            uint16_t color = p;
+            if (p != q || p != r || p != s) {
+                const int red = interpolateSamples(p >> 11, q >> 11, r >> 11, s >> 11, fractionX, fractionY);
+                const int green = interpolateSamples((p >> 5) & 63, (q >> 5) & 63,
+                    (r >> 5) & 63, (s >> 5) & 63, fractionX, fractionY);
+                const int blue = interpolateSamples(p & 31, q & 31, r & 31, s & 31, fractionX, fractionY);
+                color = static_cast<uint16_t>((red << 11) | (green << 5) | blue);
+            }
+            alphaPixel(x + column, y + row, color, alpha);
         }
     }
 }
@@ -339,8 +398,11 @@ int Canvas::fontTextWidth(const char *utf8, const assets::BitmapFont &font) cons
 }
 
 void Canvas::fontText(int x, int y, const char *utf8, const assets::BitmapFont &font,
-                      uint16_t color, int maxWidth, bool centered) {
-    if (!utf8 || !font.glyphs || !font.bitmap4bpp) return;
+                      uint16_t color, int maxWidth, bool centered, int scalePercent) {
+    if (!utf8 || !font.glyphs || !font.bitmap4bpp || scalePercent <= 0) return;
+    const auto scale = [scalePercent](int value) {
+        return (value * scalePercent + (value < 0 ? -50 : 50)) / 100;
+    };
     std::array<uint32_t, 64> codepoints{};
     std::size_t count = 0;
     const char *cursor = utf8;
@@ -350,14 +412,14 @@ void Canvas::fontText(int x, int y, const char *utf8, const assets::BitmapFont &
     bool ellipsis = false;
     int drawnWidth = 0;
     for (std::size_t index = 0; index < count; ++index)
-        drawnWidth += codepointWidth(font, codepoints[index]);
+        drawnWidth += scale(codepointWidth(font, codepoints[index]));
     if (maxWidth > 0 && drawnWidth > maxWidth) {
         ellipsis = true;
-        const int dotsWidth = 3 * codepointWidth(font, '.');
+        const int dotsWidth = 3 * scale(codepointWidth(font, '.'));
         visible = 0;
         drawnWidth = dotsWidth;
         while (visible < count) {
-            const int next = codepointWidth(font, codepoints[visible]);
+            const int next = scale(codepointWidth(font, codepoints[visible]));
             if (drawnWidth + next > maxWidth) break;
             drawnWidth += next;
             ++visible;
@@ -368,6 +430,34 @@ void Canvas::fontText(int x, int y, const char *utf8, const assets::BitmapFont &
     auto drawCodepoint = [&](uint32_t codepoint) {
         const assets::FontGlyph *glyph = fontGlyph(font, codepoint);
         if (!glyph) return;
+        if (scalePercent != 100) {
+            const int width = scale(glyph->width);
+            const int height = scale(glyph->height);
+            const int glyphX = x + scale(glyph->xOffset);
+            const int glyphY = y + scale(glyph->yOffset);
+            const int top = std::max(0, -glyphY - translationY_);
+            const int bottom = std::min(height, height_ - glyphY - translationY_);
+            const auto glyphAlpha = [&](int row, int column) {
+                const int index = row * glyph->width + column;
+                const uint8_t packed = font.bitmap4bpp[glyph->bitmapOffset + index / 2];
+                return ((index & 1) ? packed & 0x0FU : packed >> 4U) * 17;
+            };
+            for (int row = top; row < bottom; ++row) {
+                const int sourceY = samplePosition(row, glyph->height, height);
+                const int y0 = sourceY >> 8;
+                const int y1 = std::min(y0 + 1, glyph->height - 1);
+                for (int column = 0; column < width; ++column) {
+                    const int sourceX = samplePosition(column, glyph->width, width);
+                    const int x0 = sourceX >> 8;
+                    const int x1 = std::min(x0 + 1, glyph->width - 1);
+                    const uint8_t alpha = interpolateSamples(glyphAlpha(y0, x0), glyphAlpha(y0, x1),
+                        glyphAlpha(y1, x0), glyphAlpha(y1, x1), sourceX & 255, sourceY & 255);
+                    alphaPixel(glyphX + column, glyphY + row, color, alpha);
+                }
+            }
+            x += scale(glyph->advance);
+            return;
+        }
         const std::size_t pixelCount = static_cast<std::size_t>(glyph->width) * glyph->height;
         for (std::size_t pixelIndex = 0; pixelIndex < pixelCount; ++pixelIndex) {
             const uint8_t packed = font.bitmap4bpp[glyph->bitmapOffset + pixelIndex / 2U];

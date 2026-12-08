@@ -170,6 +170,9 @@ struct HudState {
 
     bool hasMinimumSpeed{false};
     int minimumSpeedKmh{0};
+    bool hasGap{false};
+    int gapMeters{0};
+    bool gapTooClose{false};
     std::array<LaneState, kMaxLanes> lanes{};
     uint8_t laneCount{0};
 
