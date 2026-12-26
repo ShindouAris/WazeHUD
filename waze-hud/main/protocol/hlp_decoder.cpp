@@ -4,6 +4,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <cstring>
 
@@ -117,10 +118,10 @@ bool HlpDecoder::handleHi(const cJSON *root, HudState &state) {
 }
 
 bool HlpDecoder::decodeState(const cJSON *root, HudState &state) {
-    const uint32_t timestamp = unsigned32Or(root, "ts", 0);
-    if (haveTimestamp_ && static_cast<int32_t>(timestamp - lastTimestamp_) <= 0) {
-        ESP_LOGD(kTag, "Discarding stale state ts=%lu last=%lu",
-                 static_cast<unsigned long>(timestamp), static_cast<unsigned long>(lastTimestamp_));
+    const int64_t timestamp = std::max<int64_t>(0, integer64Or(root, "ts", 0));
+    if (haveTimestamp_ && timestamp <= lastTimestamp_) {
+        ESP_LOGD(kTag, "Discarding stale state ts=%" PRId64 " last=%" PRId64,
+                 timestamp, lastTimestamp_);
         return false;
     }
 

@@ -13,7 +13,7 @@ public:
 
 private:
     uint32_t session_{0};
-    uint32_t lastTimestamp_{0};
+    int64_t lastTimestamp_{0};
     bool haveTimestamp_{false};
 };
 
