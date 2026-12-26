@@ -124,6 +124,20 @@ int main(){try{
     run({{600,hi},{700,"{\"v\":1,\"t\":\"s\",\"ts\":1,\"lan\":[[5,1],[32,32]]}\n"},{701,hi}});
     check(current.laneCount==2&&current.lanes[0].selectedMask==1,"negotiation reply lost decoded lanes");
     std::cout<<"PASS actual decoder lane payload survives duplicate hi\n";
+    run({{600,hi},{700,"{\"v\":1,\"t\":\"s\",\"ts\":4294967295,\"spd\":30}\n"},
+         {701,"{\"v\":1,\"t\":\"s\",\"ts\":4294967296,\"spd\":31}\n"}});
+    check(current.producerTimestamp==4294967296LL&&current.speedKmh==31,"speed froze at 32-bit timestamp boundary");
+    std::vector<Input> longUptime{{600,hi}};
+    for (uint32_t i=0;i<58;++i) {
+        const auto ts=5191487369LL+i*1000LL;
+        longUptime.push_back({700+i*1000,
+            "{\"v\":1,\"t\":\"s\",\"ts\":"+std::to_string(ts)+",\"spd\":"+std::to_string(i)+"}\n"});
+    }
+    longUptime.push_back({57701,"{\"v\":1,\"t\":\"s\",\"ts\":5191544369,\"spd\":1}\n"});
+    longUptime.push_back({57702,"{\"v\":1,\"t\":\"s\",\"ts\":5191543369,\"spd\":2}\n"});
+    run(longUptime);
+    check(current.producerTimestamp==5191544369LL&&current.speedKmh==57,"long uptime or stale-frame filtering failed");
+    std::cout<<"PASS USB speed updates at the 32-bit boundary and after 60 days of producer uptime\n";
     run({{0,hi},{10001,""},{10002,hi}});
     check(declarations()==4&&configHi==2,"tick-zero hi must still expire");
     run({{600,hi},{3601,""}});

@@ -177,7 +177,7 @@ struct HudState {
     int64_t clockUnixSeconds{0};
     int timezoneOffsetMinutes{0};
     uint64_t clockSyncMonotonicMs{0};
-    uint32_t producerTimestamp{0};
+    int64_t producerTimestamp{0};
     uint32_t localGeneration{0};
 };
 
